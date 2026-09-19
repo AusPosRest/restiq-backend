@@ -357,6 +357,26 @@ export class OrdersService {
   }
 
   /**
+   * pos/CAP-2 (issue #164): frees a table a waiter opened but never took an
+   * order on. Owner-only, and only while nothing exists worth keeping - still
+   * `open`, no lines, no bill - so a hard delete loses nothing (no kitchen
+   * ticket, no money). Anything else must go through the normal order flow.
+   */
+  async release(staff: PosPrincipal, orderId: string): Promise<void> {
+    const plane = this.plane()
+    await plane.$transaction(async (tx) => {
+      await setTenantContext(tx, staff.tenantId)
+      const order = await loadOrder(tx, staff.tenantId, orderId)
+      await assertOwner(tx, order, staff)
+      const [lines, bills] = await Promise.all([tx.orderLine.count({ where: { orderId } }), tx.bill.count({ where: { orderId } })])
+      if (order.status !== 'open' || lines > 0 || bills > 0) {
+        throw new ConflictException({ code: 'conflict', message: 'Only an order with no items can be released' })
+      }
+      await tx.order.delete({ where: { id: orderId } })
+    })
+  }
+
+  /**
    * Explicit handoff, callable by anyone (not CAP-8-gated - this is a normal
    * shift-change/handoff, not one of the six manager-authorised actions).
    * The old owner cannot mutate the order once this completes.

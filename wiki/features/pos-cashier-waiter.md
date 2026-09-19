@@ -1576,3 +1576,23 @@ a real Postgres test DB)
   connectivity status", singular and static, with no real device driver
   call in this prototype; wiring it to real `Printer` rows would imply a
   liveness check this codebase has nowhere to perform.
+
+
+## Kitchen state and served flag (issue #162)
+
+- **Why:** the POS floor needs to tell a waiter that food is ready. Tickets are only readable in the kitchen realm and nothing recorded "served".
+- **`OrderView`** (every POS order read, including `GET outlets/:outletId/orders`) carries `kitchenState` (`none | cooking | ready | served`) and `servedAt`. `kitchenState` is derived, not stored (`src/pos/orders/kitchen-state.ts`): no tickets -> `none`; any queued ticket -> `cooking`; all bumped -> `ready`, or `served` once `servedAt >= max(bumpedAt)`. An add-on fired after serving re-queues a ticket, so the order returns to `cooking` on its own.
+- **`POST /pos/v1/orders/:orderId/served`** - any POS staff of the tenant (no ownership needed), idempotent (overwrites `servedAt`), 409 on a closed order. Migration `20260919130000_order_served_at`.
+- **Known ceiling:** `buildOrderView` queries tickets per order, an N+1 on `listOpenOrders` (a `ponytail:` comment names the batch upgrade).
+- Tests: `test/pos-kitchen-state.e2e-spec.ts`, `src/pos/orders/kitchen-state.spec.ts`.
+
+## Owner name on orders (issue #163)
+
+- `OrderView.ownerName` (every POS order read) is the owning staff member's display name, `null` when `ownerId` is null (guest QR and kiosk orders). It exists so the POS Orders screen and Floor show names instead of raw staff ids.
+- Resolved in `buildOrderView` with one `staffUser` read per order; a `ponytail:` comment notes the same N+1 upgrade path as the ticket read.
+- Tests: `test/pos-open-held-orders.e2e-spec.ts` (name after create and after transfer, null for an unowned QR order).
+
+## Release an empty table (issue #164)
+
+- **`DELETE /pos/v1/orders/:orderId`** (204) frees a table a waiter opened but never took an order on. Owner-only (or unclaimed), and only while the order is still `open` with no lines and no bill; otherwise 409 `conflict`. A hard delete, since nothing kitchen- or money-side exists yet.
+- Tests: `test/pos-orders.e2e-spec.ts` ("releasing an empty table").
