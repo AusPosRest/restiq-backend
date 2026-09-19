@@ -2,6 +2,7 @@ import { Type } from 'class-transformer'
 import { ArrayMaxSize, ArrayUnique, IsArray, IsEnum, IsInt, IsOptional, IsString, IsUUID, Min, MinLength, ValidateNested } from 'class-validator'
 import { ComboSelectionDto } from '../../admin'
 import type { OrderSource, OrderStatus } from '../../generated/prisma/client'
+import type { KitchenState } from './kitchen-state'
 
 const ORDER_STATUSES = ['open', 'sent', 'closed'] as const
 
@@ -50,6 +51,12 @@ export interface OrderView {
   // The guest TableSession this order was placed from - null for every
   // pos-source order.
   sessionId: string | null
+  // kitchen-display/CAP-6 (issue #162): when staff last marked this order
+  // served - null until then, overwritten (not cleared) on a repeat call.
+  servedAt: string | null
+  // Derived from this order's tickets (+ servedAt above) by
+  // kitchen-state.ts's deriveKitchenState - not a stored column.
+  kitchenState: KitchenState
   createdAt: string
   updatedAt: string
   lines: OrderLineView[]

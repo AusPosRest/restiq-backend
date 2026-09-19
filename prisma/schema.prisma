@@ -1289,6 +1289,12 @@ model Order {
   // from (see guest/orders/orders.service.ts's placeOrder). Null for every
   // pos-source order, which has no guest session.
   sessionId   String?     @map("session_id") @db.Uuid
+  // kitchen-display/CAP-6 (issue #162): set when staff mark the order served
+  // at the table/counter - overwritten (not cleared) on repeat calls, so
+  // this is idempotent, not a one-shot flag. Compared against the order's
+  // tickets' bumpedAt in buildOrderView's kitchenState derivation - see
+  // orders/kitchen-state.ts.
+  servedAt    DateTime?   @map("served_at") @db.Timestamptz(6)
   createdAt   DateTime    @default(now()) @map("created_at") @db.Timestamptz(6)
   updatedAt   DateTime    @updatedAt @map("updated_at") @db.Timestamptz(6)
 
