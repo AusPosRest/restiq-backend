@@ -67,6 +67,14 @@ export class PosOrdersController {
     return this.orders.transfer(staff, orderId, dto)
   }
 
+  // kitchen-display/CAP-6 (issue #162): idempotent overwrite, same posture as
+  // openOrClaimTable above - 200, not the framework's default 201.
+  @Post('orders/:orderId/served')
+  @HttpCode(200)
+  markServed(@CurrentStaff() staff: PosPrincipal, @Param('orderId') orderId: string): Promise<OrderView> {
+    return this.orders.markServed(staff, orderId)
+  }
+
   @Post('orders/:orderId/lines')
   @HttpCode(201)
   addLine(@CurrentStaff() staff: PosPrincipal, @Param('orderId') orderId: string, @Body() dto: AddOrderLineDto): Promise<OrderView> {

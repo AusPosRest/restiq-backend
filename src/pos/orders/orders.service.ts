@@ -8,6 +8,7 @@ import { BadRequestException, ConflictException, ForbiddenException, Injectable,
 import type { Order, Prisma } from '../../generated/prisma/client'
 import { KitchenTicketsService } from '../../kitchen'
 import { PosPrincipal, RegionRegistryService, uuidv7 } from '../../platform'
+import { deriveKitchenState } from './kitchen-state'
 import { OrderLineView, OrderView, TableMapEntry, TransferOrderDto, UpdateOrderStatusDto } from './orders.dtos'
 
 export type Tx = Prisma.TransactionClient
@@ -100,12 +101,19 @@ function toOrderLineView(line: OrderLineWithModifiers): OrderLineView {
 
 /** Builds the full OrderView (base fields + lines) - the shape every order read/mutation endpoint returns. */
 export async function buildOrderView(tx: Tx, order: Order): Promise<OrderView> {
-  const [lines, table] = await Promise.all([
+  // ponytail: one extra query per order for its tickets - fine for
+  // getOrder/updateStatus/transfer/markServed (one order each), but
+  // listOpenOrders calls buildOrderView per order in the list, so this is an
+  // N+1 there. Upgrade path if it's ever measured: fetch all of the outlet's
+  // tickets once in listOpenOrders and pass the per-order slice in instead of
+  // re-querying here.
+  const [lines, table, tickets] = await Promise.all([
     tx.orderLine.findMany({ where: { orderId: order.id }, include: ORDER_LINE_INCLUDE, orderBy: { createdAt: 'asc' } }),
     // pos/CAP-9 (issue #94): resolved here, the single projection point every
     // order endpoint routes through, rather than per-caller - null for a
     // counter order (tableId null), same as the guard below reads.
     order.tableId ? tx.diningTable.findUnique({ where: { id: order.tableId }, select: { label: true } }) : Promise.resolve(null),
+    tx.ticket.findMany({ where: { orderId: order.id }, select: { status: true, bumpedAt: true } }),
   ])
   return {
     id: order.id,
@@ -118,6 +126,8 @@ export async function buildOrderView(tx: Tx, order: Order): Promise<OrderView> {
     tokenNumber: order.tokenNumber,
     source: order.source,
     sessionId: order.sessionId,
+    servedAt: order.servedAt?.toISOString() ?? null,
+    kitchenState: deriveKitchenState(tickets, order.servedAt),
     createdAt: order.createdAt.toISOString(),
     updatedAt: order.updatedAt.toISOString(),
     lines: lines.map(toOrderLineView),
@@ -290,6 +300,25 @@ export class OrdersService {
       await setTenantContext(tx, staff.tenantId)
       const order = await loadOrder(tx, staff.tenantId, orderId)
       return buildOrderView(tx, order)
+    })
+  }
+
+  /**
+   * kitchen-display/CAP-6 (issue #162): marks the order served - like
+   * getOrder, viewing/serving an order never requires ownership. Idempotent:
+   * a repeat call just overwrites servedAt with the current time, same
+   * "overwrite, don't error" posture as openOrClaimTable's get-or-open.
+   */
+  async markServed(staff: PosPrincipal, orderId: string): Promise<OrderView> {
+    const plane = this.plane()
+    return plane.$transaction(async (tx) => {
+      await setTenantContext(tx, staff.tenantId)
+      const order = await loadOrder(tx, staff.tenantId, orderId)
+      if (order.status === 'closed') {
+        throw new ConflictException({ code: 'conflict', message: 'This order is closed' })
+      }
+      const updated = await tx.order.update({ where: { id: orderId }, data: { servedAt: new Date() } })
+      return buildOrderView(tx, updated)
     })
   }
 
