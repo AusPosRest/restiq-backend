@@ -823,3 +823,5 @@
   counter-orders suites green. See
   [wiki/features/pos-cashier-waiter.md](../features/pos-cashier-waiter.md)
   (Payments, first slice).
+
+- 2026-09-19 - POS order `kitchenState` + `servedAt` and `POST orders/:id/served` (#162), feeds the web POS redesign (restiq-web#268). See [wiki/features/pos-cashier-waiter.md](../features/pos-cashier-waiter.md).
