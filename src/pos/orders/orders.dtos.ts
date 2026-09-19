@@ -37,6 +37,8 @@ export interface OrderView {
   // guest-placed (source 'qr') order that no staff member has yet taken over
   // via transfer() - see Order.ownerId's schema comment.
   ownerId: string | null
+  // issue #163: the owner's display name, null when ownerId is null.
+  ownerName: string | null
   status: OrderStatus
   // pos/CAP-6 (issue #62): null on every table (dine-in) order; a real,
   // gapless-per-outlet sequential number on a counter order (tableId null),

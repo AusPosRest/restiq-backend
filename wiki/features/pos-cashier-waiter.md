@@ -1584,3 +1584,9 @@ a real Postgres test DB)
 - **`POST /pos/v1/orders/:orderId/served`** - any POS staff of the tenant (no ownership needed), idempotent (overwrites `servedAt`), 409 on a closed order. Migration `20260919130000_order_served_at`.
 - **Known ceiling:** `buildOrderView` queries tickets per order, an N+1 on `listOpenOrders` (a `ponytail:` comment names the batch upgrade).
 - Tests: `test/pos-kitchen-state.e2e-spec.ts`, `src/pos/orders/kitchen-state.spec.ts`.
+
+## Owner name on orders (issue #163)
+
+- `OrderView.ownerName` (every POS order read) is the owning staff member's display name, `null` when `ownerId` is null (guest QR and kiosk orders). It exists so the POS Orders screen and Floor show names instead of raw staff ids.
+- Resolved in `buildOrderView` with one `staffUser` read per order; a `ponytail:` comment notes the same N+1 upgrade path as the ticket read.
+- Tests: `test/pos-open-held-orders.e2e-spec.ts` (name after create and after transfer, null for an unowned QR order).

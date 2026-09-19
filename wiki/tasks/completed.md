@@ -825,3 +825,5 @@
   (Payments, first slice).
 
 - 2026-09-19 - POS order `kitchenState` + `servedAt` and `POST orders/:id/served` (#162), feeds the web POS redesign (restiq-web#268). See [wiki/features/pos-cashier-waiter.md](../features/pos-cashier-waiter.md).
+
+- 2026-09-19 - `ownerName` on the POS order view (#163), feeds the web Orders tabs (restiq-web#271). See [wiki/features/pos-cashier-waiter.md](../features/pos-cashier-waiter.md).
