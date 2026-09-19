@@ -1590,3 +1590,8 @@ a real Postgres test DB)
 - `OrderView.ownerName` (every POS order read) is the owning staff member's display name, `null` when `ownerId` is null (guest QR and kiosk orders). It exists so the POS Orders screen and Floor show names instead of raw staff ids.
 - Resolved in `buildOrderView` with one `staffUser` read per order; a `ponytail:` comment notes the same N+1 upgrade path as the ticket read.
 - Tests: `test/pos-open-held-orders.e2e-spec.ts` (name after create and after transfer, null for an unowned QR order).
+
+## Release an empty table (issue #164)
+
+- **`DELETE /pos/v1/orders/:orderId`** (204) frees a table a waiter opened but never took an order on. Owner-only (or unclaimed), and only while the order is still `open` with no lines and no bill; otherwise 409 `conflict`. A hard delete, since nothing kitchen- or money-side exists yet.
+- Tests: `test/pos-orders.e2e-spec.ts` ("releasing an empty table").

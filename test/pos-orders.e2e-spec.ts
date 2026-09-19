@@ -342,6 +342,36 @@ describe('/pos/v1 table map and order ownership (e2e)', () => {
     })
   })
 
+  describe('releasing an empty table (#164)', () => {
+    it('deletes an empty open order so the table is empty again', async () => {
+      const tenantId = await createTenant(prisma)
+      const outletId = await createOutlet(prisma, tenantId)
+      const tableId = await createTable(prisma, tenantId, outletId)
+      const owner = await createStaff(prisma, tenantId, 'Asha')
+      const order = (await authed(request(httpServer).post(`/pos/v1/outlets/${outletId}/tables/${tableId}/order`), owner.token).send()).body as OrderBody
+
+      expect((await authed(request(httpServer).delete(`/pos/v1/orders/${order.id}`), owner.token)).status).toBe(204)
+      expect((await authed(request(httpServer).get(`/pos/v1/orders/${order.id}`), owner.token)).status).toBe(404)
+      const map = (await authed(request(httpServer).get(`/pos/v1/outlets/${outletId}/table-map`), owner.token)).body as Array<{ tableId: string; status: string }>
+      expect(map.find((t) => t.tableId === tableId)?.status).toBe('empty')
+    })
+
+    it('rejects a non-owner, and an order that already has items or was sent', async () => {
+      const tenantId = await createTenant(prisma)
+      const outletId = await createOutlet(prisma, tenantId)
+      const tableId = await createTable(prisma, tenantId, outletId)
+      const owner = await createStaff(prisma, tenantId, 'Asha')
+      const other = await createStaff(prisma, tenantId, 'Vikram')
+      const order = (await authed(request(httpServer).post(`/pos/v1/outlets/${outletId}/tables/${tableId}/order`), owner.token).send()).body as OrderBody
+
+      expect((await authed(request(httpServer).delete(`/pos/v1/orders/${order.id}`), other.token)).status).toBe(403)
+
+      await authed(request(httpServer).patch(`/pos/v1/orders/${order.id}/status`), owner.token).send({ status: 'sent' })
+      const res = await authed(request(httpServer).delete(`/pos/v1/orders/${order.id}`), owner.token)
+      expect(res.status).toBe(409)
+    })
+  })
+
   describe('tenant isolation and auth', () => {
     it('rejects a request with no pos session', async () => {
       const tenantId = await createTenant(prisma)

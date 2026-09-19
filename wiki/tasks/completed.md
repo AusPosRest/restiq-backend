@@ -1,5 +1,7 @@
 # Completed
 
+- **2026-09-19** - Release an empty table, issue #164. `DELETE /pos/v1/orders/:orderId` deletes an owned, unsent order with no lines and no bill (409 otherwise), so a waiter can free a table they opened by mistake. Web half: restiq-web#274.
+
 - **2026-09-19** - Combo menu, issue #160 (backend half of restiq-web#264). Combos are built
   from slots (`combo_slots`, `combo_slot_options`: pick N of these, or one fixed item, with
   per-option extra charges); `combos` gains `photo_url`, `available`, `archived_at` (live names

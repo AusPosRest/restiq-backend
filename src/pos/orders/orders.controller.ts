@@ -62,6 +62,13 @@ export class PosOrdersController {
     return this.orders.updateStatus(staff, orderId, dto)
   }
 
+  // 204: nothing to return once the order is gone.
+  @Delete('orders/:orderId')
+  @HttpCode(204)
+  release(@CurrentStaff() staff: PosPrincipal, @Param('orderId') orderId: string): Promise<void> {
+    return this.orders.release(staff, orderId)
+  }
+
   @Post('orders/:orderId/transfer')
   transfer(@CurrentStaff() staff: PosPrincipal, @Param('orderId') orderId: string, @Body() dto: TransferOrderDto): Promise<OrderView> {
     return this.orders.transfer(staff, orderId, dto)
