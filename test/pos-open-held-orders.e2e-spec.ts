@@ -21,6 +21,7 @@ interface OrderBody {
   tableId: string | null
   tableLabel: string | null
   ownerId: string
+  ownerName: string | null
   status: 'open' | 'sent' | 'closed'
   createdAt: string
   updatedAt: string
@@ -216,6 +217,7 @@ describe('/pos/v1 outlet-wide open and held orders (e2e)', () => {
 
     const beforeList = (await authed(request(httpServer).get(`/pos/v1/outlets/${outletId}/orders`), incoming.token)).body as OrderBody[]
     expect(beforeList[0].ownerId).toBe(original.id)
+    expect(beforeList[0].ownerName).toBe('Asha')
 
     await authed(request(httpServer).post(`/pos/v1/orders/${order.id}/transfer`), incoming.token).send({
       newOwnerStaffId: incoming.id,
@@ -225,6 +227,21 @@ describe('/pos/v1 outlet-wide open and held orders (e2e)', () => {
     expect(afterList).toHaveLength(1)
     expect(afterList[0].id).toBe(order.id)
     expect(afterList[0].ownerId).toBe(incoming.id)
+    expect(afterList[0].ownerName).toBe('Vikram')
+  })
+
+  it('returns a null ownerName for an unowned guest QR order (issue #163)', async () => {
+    const tenantId = await createTenant(prisma)
+    const outletId = await createOutlet(prisma, tenantId)
+    const tableId = await createTable(prisma, tenantId, outletId)
+    const waiter = await createStaff(prisma, tenantId, 'Asha', outletId)
+    const qrOrder = await prisma.order.create({
+      data: { tenantId, outletId, tableId, ownerId: null, status: 'sent', source: 'qr' },
+    })
+
+    const orders = (await authed(request(httpServer).get(`/pos/v1/outlets/${outletId}/orders`), waiter.token)).body as OrderBody[]
+    const listed = orders.find((o) => o.id === qrOrder.id)
+    expect(listed?.ownerName).toBeNull()
   })
 
   it('lets any staff member view the list, not only order owners', async () => {

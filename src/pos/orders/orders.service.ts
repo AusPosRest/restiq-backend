@@ -107,13 +107,16 @@ export async function buildOrderView(tx: Tx, order: Order): Promise<OrderView> {
   // N+1 there. Upgrade path if it's ever measured: fetch all of the outlet's
   // tickets once in listOpenOrders and pass the per-order slice in instead of
   // re-querying here.
-  const [lines, table, tickets] = await Promise.all([
+  // ponytail: same N+1 note applies to the owner lookup below (one small read per order on the list).
+  const [lines, table, tickets, owner] = await Promise.all([
     tx.orderLine.findMany({ where: { orderId: order.id }, include: ORDER_LINE_INCLUDE, orderBy: { createdAt: 'asc' } }),
     // pos/CAP-9 (issue #94): resolved here, the single projection point every
     // order endpoint routes through, rather than per-caller - null for a
     // counter order (tableId null), same as the guard below reads.
     order.tableId ? tx.diningTable.findUnique({ where: { id: order.tableId }, select: { label: true } }) : Promise.resolve(null),
     tx.ticket.findMany({ where: { orderId: order.id }, select: { status: true, bumpedAt: true } }),
+    // issue #163: display name only, so screens never show the raw owner id - null for an unowned (guest QR / kiosk) order.
+    order.ownerId ? tx.staffUser.findUnique({ where: { id: order.ownerId }, select: { name: true } }) : Promise.resolve(null),
   ])
   return {
     id: order.id,
@@ -122,6 +125,7 @@ export async function buildOrderView(tx: Tx, order: Order): Promise<OrderView> {
     tableId: order.tableId,
     tableLabel: table?.label ?? null,
     ownerId: order.ownerId,
+    ownerName: owner?.name ?? null,
     status: order.status,
     tokenNumber: order.tokenNumber,
     source: order.source,
