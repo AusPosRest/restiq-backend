@@ -2,6 +2,7 @@
 // bump/recall/refire request body: these are shared-station-screen actions
 // with no actor attribution (SPEC open question, resolved "no" - FR-34) and
 // no parameters beyond the ticket id in the URL.
+import type { KitchenState } from '../pos/orders'
 
 export interface StationView {
   id: string
@@ -71,6 +72,9 @@ export interface ExpoOrderView {
   tokenNumber: number | null
   stations: ExpoStationEntryView[]
   waitingOn: TicketLineView[]
+  // restiq-backend#165: derived via deriveKitchenState, same posture as pos/orders' OrderView.
+  kitchenState: KitchenState
+  servedAt: string | null
 }
 
 export interface AllDaySummaryEntryView {

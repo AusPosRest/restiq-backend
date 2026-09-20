@@ -63,6 +63,8 @@ interface ExpoOrderBody {
   orderId: string
   stations: { stationId: string | null; ready: boolean; tickets: TicketBody[] }[]
   waitingOn: TicketLineBody[]
+  kitchenState: 'none' | 'cooking' | 'ready' | 'served'
+  servedAt: string | null
 }
 interface AllDaySummaryEntryBody {
   itemId: string
@@ -449,6 +451,8 @@ describe('/kitchen/v1 ticket domain, routing, and fire-on-send (e2e)', () => {
       expect(beforeBump).toHaveLength(1)
       expect(beforeBump[0]?.stations).toHaveLength(2)
       expect(beforeBump[0]?.waitingOn.map((l) => l.itemId).sort()).toEqual([grillItem, tandoorItem].sort())
+      expect(beforeBump[0]?.kitchenState).toBe('cooking')
+      expect(beforeBump[0]?.servedAt).toBeNull()
 
       const tandoorTicket = beforeBump[0]?.stations.find((s) => s.stationId === tandoor)?.tickets[0]
       await authed(request(httpServer).post(`/kitchen/v1/tickets/${tandoorTicket?.id}/bump`), waiter.token).send()
@@ -459,6 +463,19 @@ describe('/kitchen/v1 ticket domain, routing, and fire-on-send (e2e)', () => {
       expect(tandoorEntry?.ready).toBe(true)
       expect(grillEntry?.ready).toBe(false)
       expect(afterBump[0]?.waitingOn.map((l) => l.itemId)).toEqual([grillItem])
+      expect(afterBump[0]?.kitchenState).toBe('cooking')
+
+      const grillTicket = afterBump[0]?.stations.find((s) => s.stationId === grill)?.tickets[0]
+      await authed(request(httpServer).post(`/kitchen/v1/tickets/${grillTicket?.id}/bump`), waiter.token).send()
+      const afterAllBumped = (await authed(request(httpServer).get(`/kitchen/v1/outlets/${outletId}/expo`), waiter.token)).body as ExpoOrderBody[]
+      expect(afterAllBumped[0]?.kitchenState).toBe('ready')
+      expect(afterAllBumped[0]?.servedAt).toBeNull()
+
+      const servedRes = await authed(request(httpServer).post(`/pos/v1/orders/${orderId}/served`), waiter.token).send()
+      expect(servedRes.status).toBe(200)
+      const afterServed = (await authed(request(httpServer).get(`/kitchen/v1/outlets/${outletId}/expo`), waiter.token)).body as ExpoOrderBody[]
+      expect(afterServed[0]?.kitchenState).toBe('served')
+      expect(afterServed[0]?.servedAt).not.toBeNull()
     })
   })
 

@@ -11,6 +11,7 @@
 import { ConflictException, Injectable, NotFoundException } from '@nestjs/common'
 import type { Order, OrderLine, Prisma, Station } from '../generated/prisma/client'
 import { PosPrincipal, RegionRegistryService } from '../platform'
+import { deriveKitchenState } from '../pos/orders'
 import { setTenantContext } from './tenant-context'
 import { AllDaySummaryEntryView, ExpoOrderView, ExpoStationEntryView, StationView, TicketLineView, TicketView } from './tickets.dtos'
 
@@ -295,8 +296,17 @@ export class KitchenTicketsService {
           tickets: ticketsAtStation,
         }))
         const waitingOn = views.filter((t) => t.status === 'queued').flatMap((t) => t.lines.filter((l) => !l.voided))
+        const kitchenState = deriveKitchenState(tickets, order.servedAt)
 
-        result.push({ orderId: order.id, tableLabel: order.table?.label ?? null, tokenNumber: order.tokenNumber, stations, waitingOn })
+        result.push({
+          orderId: order.id,
+          tableLabel: order.table?.label ?? null,
+          tokenNumber: order.tokenNumber,
+          stations,
+          waitingOn,
+          kitchenState,
+          servedAt: order.servedAt?.toISOString() ?? null,
+        })
       }
       return result
     })
