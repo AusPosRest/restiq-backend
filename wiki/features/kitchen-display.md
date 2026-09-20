@@ -27,10 +27,10 @@ documented here verbatim.
   (`PATCH /admin/v1/menu/items/:itemId/station { stationId? }`, also settable
   at create time via `CreateItemDto.stationId`). Null = unrouted.
 - `Ticket` (`tickets`): `id, tenantId, outletId, orderId, stationId?,
-  status (queued|bumped), recallCount, firedAt, bumpedAt?, recalledAt?`.
-  One row per `(order, resolved station)` - never one row per fire event.
-  `stationId: null` is the synthetic "unrouted" grouping (only possible when
-  the outlet had zero stations at fire time).
+  status (queued|preparing|bumped), recallCount, firedAt, startedAt?,
+  bumpedAt?, recalledAt?`. One row per `(order, resolved station)` - never
+  one row per fire event. `stationId: null` is the synthetic "unrouted"
+  grouping (only possible when the outlet had zero stations at fire time).
 - `TicketLine` (`ticket_lines`): `id, tenantId, ticketId, orderLineId,
   quantity, addOnBatch (int, default 0), voided (bool, default false),
   createdAt`. Unique on `(ticketId, orderLineId)` - an OrderLine is ticketed
@@ -40,9 +40,9 @@ documented here verbatim.
   fired line without deleting the row; **no current caller sets it** - see
   Key decisions.
 - `TicketEvent` (`ticket_events`): `id, tenantId, ticketId, type
-  (bumped|recalled|refired|add_on_fired), occurredAt`. Append-only - this is
-  what "recall history" (CAP-4) actually reads from; `Ticket.recallCount`/
-  `recalledAt` are a fast-read cache of the same facts.
+  (bumped|recalled|refired|add_on_fired|started), occurredAt`. Append-only -
+  this is what "recall history" (CAP-4) actually reads from;
+  `Ticket.recallCount`/`recalledAt` are a fast-read cache of the same facts.
 - RLS: `tenant_isolation` + `operator_read` on all three new tables, same
   policy shape as every other tenant-owned table (copied from
   `floor_plan_stations`'s migration).
@@ -74,9 +74,9 @@ documented here verbatim.
 - `GET /kitchen/v1/outlets/:outletId/stations` -> `StationView[]`
   (`{ id, name, ageingThresholdMinutes }`) - the picker list.
 - `GET /kitchen/v1/outlets/:outletId/stations/:stationId/queue` ->
-  `TicketView[]`, queued tickets oldest-first (`firedAt asc`). `:stationId`
-  accepts a real station id **or the literal string `"unrouted"`** to read
-  the synthetic no-station grouping.
+  `TicketView[]`, still-open (`queued` or `preparing`) tickets oldest-first
+  (`firedAt asc`). `:stationId` accepts a real station id **or the literal
+  string `"unrouted"`** to read the synthetic no-station grouping.
 - `GET /kitchen/v1/outlets/:outletId/expo` -> `ExpoOrderView[]` - every
   order with status `"sent"` that has at least one ticket, tickets
   re-consolidated per station with a `ready` flag (`every ticket at that
@@ -87,23 +87,43 @@ documented here verbatim.
   (`TicketView & { recallHistory: string[] }`), most-recently-bumped first.
 - `GET /kitchen/v1/outlets/:outletId/all-day-summary` ->
   `AllDaySummaryEntryView[]` (`{ itemId, itemName, quantity }`) - summed
-  only from real `queued`, non-voided `TicketLine`s.
-- `POST /kitchen/v1/tickets/:ticketId/bump` -> `TicketView`. `409 conflict`
-  if already bumped.
+  only from real still-open (`queued` or `preparing`), non-voided
+  `TicketLine`s.
+- `POST /kitchen/v1/tickets/:ticketId/start` -> `TicketView`
+  (issue #166 - a cook tapping START). `queued -> preparing`,
+  `startedAt` stamped, a `started` `TicketEvent` logged. Idempotent on an
+  already-`preparing` ticket (returned unchanged, no new event).
+  `409 conflict` if already bumped.
+- `POST /kitchen/v1/tickets/:ticketId/bump` -> `TicketView`. Works from
+  `queued` **or** `preparing`. `409 conflict` if already bumped.
 - `POST /kitchen/v1/tickets/:ticketId/recall` -> `TicketView`
   (`recalled: true`, `recallCount` incremented). `409 conflict` if the
   ticket isn't currently bumped.
 - `POST /kitchen/v1/tickets/:ticketId/refire` -> `TicketView`. See Key
   decisions for what "refire" means here.
-- No request bodies on the three action endpoints and no actor attribution
+- No request bodies on any action endpoint and no actor attribution
   anywhere in this API (approved decision, SPEC open question resolved
   "no" - shared station screen, FR-34).
 
 `TicketView`: `{ id, orderId, stationId, stationName, tableLabel,
-tokenNumber, status, firedAt, bumpedAt, recallCount, recalled, lines[] }`.
-`TicketLineView`: `{ id, orderLineId, itemId, itemName, variantName,
-quantity, seatNumber, modifiers[{id,name}], addOnBatch, voided }`. Exact
-shapes: `src/kitchen/tickets.dtos.ts`.
+tokenNumber, status, firedAt, startedAt, bumpedAt, recallCount, recalled,
+lines[] }`. `TicketLineView`: `{ id, orderLineId, itemId, itemName,
+variantName, quantity, seatNumber, modifiers[{id,name}], addOnBatch,
+voided }`. Exact shapes: `src/kitchen/tickets.dtos.ts`.
+
+### The `preparing` step (issue #166)
+
+A ticket's status is `queued -> preparing -> bumped` - the middle step is a
+cook tapping START before the food is actually ready to bump. `start()`
+only ever moves a `queued` ticket to `preparing` (idempotent if it's already
+there); `bump` keeps its name and now accepts either `queued` or
+`preparing` as its source state, so a station that never uses START still
+works exactly as before. Every read that previously treated `status ===
+'queued'` as "still open" (the station queue, the all-day summary, expo's
+waiting-on panel, `deriveKitchenState`) now treats `preparing` the same way
+- a preparing ticket is still cooking, not yet ready. `recall` and `refire`
+both clear `startedAt` back to `null` on their way to `queued`, since
+re-queuing means the cook starts over.
 
 ## Integration points for later stories
 

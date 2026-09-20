@@ -3,9 +3,10 @@
 // caller, same posture as pos/bills/tax.ts's computeTax.
 export type KitchenState = 'none' | 'cooking' | 'ready' | 'served'
 
-export function deriveKitchenState(tickets: { status: 'queued' | 'bumped'; bumpedAt: Date | null }[], servedAt: Date | null): KitchenState {
+export function deriveKitchenState(tickets: { status: 'queued' | 'preparing' | 'bumped'; bumpedAt: Date | null }[], servedAt: Date | null): KitchenState {
   if (tickets.length === 0) return 'none'
-  if (tickets.some((t) => t.status === 'queued')) return 'cooking'
+  // Not-yet-bumped covers both queued and preparing (issue #166) - either one is still cooking.
+  if (tickets.some((t) => t.status !== 'bumped')) return 'cooking'
 
   // Every ticket is bumped here, so every bumpedAt is set (bump() always
   // stamps it) - the fallback below only guards the type, not a real case.

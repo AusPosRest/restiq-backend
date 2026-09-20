@@ -47,8 +47,9 @@ export interface TicketView {
   stationName: string | null
   tableLabel: string | null
   tokenNumber: number | null
-  status: 'queued' | 'bumped'
+  status: 'queued' | 'preparing' | 'bumped'
   firedAt: string
+  startedAt: string | null
   bumpedAt: string | null
   recallCount: number
   // Derived, not a stored column: true only while the ticket is queued as a

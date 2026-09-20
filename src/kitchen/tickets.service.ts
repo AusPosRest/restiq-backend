@@ -95,7 +95,7 @@ function toTicketLineView(line: TicketLineWithOrderLine): TicketLineView {
   }
 }
 
-async function buildTicketView(tx: Tx, ticket: { id: string; orderId: string; stationId: string | null; status: string; firedAt: Date; bumpedAt: Date | null; recallCount: number }): Promise<TicketView> {
+async function buildTicketView(tx: Tx, ticket: { id: string; orderId: string; stationId: string | null; status: string; firedAt: Date; startedAt: Date | null; bumpedAt: Date | null; recallCount: number }): Promise<TicketView> {
   const [lines, station, order] = await Promise.all([
     tx.ticketLine.findMany({ where: { ticketId: ticket.id }, include: TICKET_LINE_INCLUDE, orderBy: { createdAt: 'asc' } }),
     ticket.stationId ? tx.station.findUnique({ where: { id: ticket.stationId } }) : Promise.resolve(null),
@@ -110,6 +110,7 @@ async function buildTicketView(tx: Tx, ticket: { id: string; orderId: string; st
     tokenNumber: order?.tokenNumber ?? null,
     status: ticket.status as TicketView['status'],
     firedAt: ticket.firedAt.toISOString(),
+    startedAt: ticket.startedAt?.toISOString() ?? null,
     bumpedAt: ticket.bumpedAt?.toISOString() ?? null,
     recallCount: ticket.recallCount,
     // A ticket can only re-enter "queued" from "bumped" via recall() below,
@@ -163,17 +164,17 @@ export class KitchenTicketsService {
    * A single new line added to an already-"sent" order (pos/CAP-3's addLine
    * allows this - see order-lines.service.ts's assertOrderNotClosed, not
    * assertOrderOpenForEdit). Appends an ADD-ON batch to the station's
-   * existing QUEUED ticket; opens a brand-new ticket at that station only if
-   * there is no ticket there yet, or the prior one there was already bumped
-   * (documented edge, issue #67 scope) - never a second ticket alongside a
-   * still-queued one.
+   * existing still-open (queued OR preparing, issue #166) ticket; opens a
+   * brand-new ticket at that station only if there is no ticket there yet,
+   * or the prior one there was already bumped (documented edge, issue #67
+   * scope) - never a second ticket alongside a still-open one.
    */
   async fireAddedLine(tx: Tx, order: Pick<Order, 'id' | 'tenantId' | 'outletId'>, line: Pick<OrderLine, 'id' | 'quantity'> & { item: { stationId: string | null } }): Promise<void> {
     const defaultStationId = await resolveDefaultStationId(tx, order.tenantId, order.outletId)
     const stationId = line.item.stationId ?? defaultStationId
 
     const existing = await tx.ticket.findFirst({ where: { orderId: order.id, stationId }, orderBy: { firedAt: 'desc' } })
-    if (existing && existing.status === 'queued') {
+    if (existing && existing.status !== 'bumped') {
       const maxBatch = await tx.ticketLine.aggregate({ where: { ticketId: existing.id }, _max: { addOnBatch: true } })
       const nextBatch = (maxBatch._max.addOnBatch ?? 0) + 1
       await tx.ticketLine.create({ data: { tenantId: order.tenantId, ticketId: existing.id, orderLineId: line.id, quantity: line.quantity, addOnBatch: nextBatch } })
@@ -187,6 +188,27 @@ export class KitchenTicketsService {
 
   // -- actions (CAP-2/CAP-4, no actor attribution) --------------------------
 
+  /**
+   * A cook tapping START (issue #166): queued -> preparing, the middle step
+   * before bump. Idempotent on an already-preparing ticket (no new event,
+   * startedAt untouched) - bumped is the only status this can't move from.
+   */
+  async start(staff: PosPrincipal, ticketId: string): Promise<TicketView> {
+    const plane = this.plane()
+    return plane.$transaction(async (tx) => {
+      await setTenantContext(tx, staff.tenantId)
+      const ticket = await loadTicket(tx, staff.tenantId, ticketId)
+      if (ticket.status === 'preparing') return buildTicketView(tx, ticket)
+      if (ticket.status === 'bumped') {
+        throw new ConflictException({ code: 'conflict', message: 'This ticket is already bumped' })
+      }
+      const updated = await tx.ticket.update({ where: { id: ticketId }, data: { status: 'preparing', startedAt: new Date() } })
+      await tx.ticketEvent.create({ data: { tenantId: staff.tenantId, ticketId, type: 'started' } })
+      return buildTicketView(tx, updated)
+    })
+  }
+
+  /** bump works from queued OR preparing (issue #166) - only an already-bumped ticket conflicts. */
   async bump(staff: PosPrincipal, ticketId: string): Promise<TicketView> {
     const plane = this.plane()
     return plane.$transaction(async (tx) => {
@@ -212,7 +234,7 @@ export class KitchenTicketsService {
       }
       const updated = await tx.ticket.update({
         where: { id: ticketId },
-        data: { status: 'queued', recallCount: { increment: 1 }, recalledAt: new Date() },
+        data: { status: 'queued', recallCount: { increment: 1 }, recalledAt: new Date(), startedAt: null },
       })
       await tx.ticketEvent.create({ data: { tenantId: staff.tenantId, ticketId, type: 'recalled' } })
       return buildTicketView(tx, updated)
@@ -232,7 +254,7 @@ export class KitchenTicketsService {
     return plane.$transaction(async (tx) => {
       await setTenantContext(tx, staff.tenantId)
       await loadTicket(tx, staff.tenantId, ticketId)
-      const updated = await tx.ticket.update({ where: { id: ticketId }, data: { status: 'queued', bumpedAt: null } })
+      const updated = await tx.ticket.update({ where: { id: ticketId }, data: { status: 'queued', bumpedAt: null, startedAt: null } })
       await tx.ticketEvent.create({ data: { tenantId: staff.tenantId, ticketId, type: 'refired' } })
       return buildTicketView(tx, updated)
     })
@@ -250,14 +272,14 @@ export class KitchenTicketsService {
     })
   }
 
-  /** CAP-2: queued tickets for one station, oldest-left (firedAt asc) so ageing reads left-to-right. */
+  /** CAP-2: still-open (queued or preparing, issue #166) tickets for one station, oldest-left (firedAt asc) so ageing reads left-to-right. */
   async stationQueue(staff: PosPrincipal, outletId: string, stationIdParam: string): Promise<TicketView[]> {
     const plane = this.plane()
     return plane.$transaction(async (tx) => {
       await setTenantContext(tx, staff.tenantId)
       await loadOutlet(tx, staff.tenantId, outletId)
       const stationId = await resolveStationParam(tx, staff.tenantId, outletId, stationIdParam)
-      const tickets = await tx.ticket.findMany({ where: { tenantId: staff.tenantId, outletId, stationId, status: 'queued' }, orderBy: { firedAt: 'asc' } })
+      const tickets = await tx.ticket.findMany({ where: { tenantId: staff.tenantId, outletId, stationId, status: { in: ['queued', 'preparing'] } }, orderBy: { firedAt: 'asc' } })
       return Promise.all(tickets.map((t) => buildTicketView(tx, t)))
     })
   }
@@ -295,7 +317,7 @@ export class KitchenTicketsService {
           ready: ticketsAtStation.every((t) => t.status === 'bumped'),
           tickets: ticketsAtStation,
         }))
-        const waitingOn = views.filter((t) => t.status === 'queued').flatMap((t) => t.lines.filter((l) => !l.voided))
+        const waitingOn = views.filter((t) => t.status !== 'bumped').flatMap((t) => t.lines.filter((l) => !l.voided))
         const kitchenState = deriveKitchenState(tickets, order.servedAt)
 
         result.push({
@@ -331,14 +353,14 @@ export class KitchenTicketsService {
     })
   }
 
-  /** CAP-5: per-item live counts derived only from real queued, non-voided ticket lines - never fabricated. */
+  /** CAP-5: per-item live counts derived only from real still-open (queued or preparing, issue #166), non-voided ticket lines - never fabricated. */
   async allDaySummary(staff: PosPrincipal, outletId: string): Promise<AllDaySummaryEntryView[]> {
     const plane = this.plane()
     return plane.$transaction(async (tx) => {
       await setTenantContext(tx, staff.tenantId)
       await loadOutlet(tx, staff.tenantId, outletId)
       const lines = await tx.ticketLine.findMany({
-        where: { tenantId: staff.tenantId, voided: false, ticket: { outletId, status: 'queued' } },
+        where: { tenantId: staff.tenantId, voided: false, ticket: { outletId, status: { in: ['queued', 'preparing'] } } },
         include: { orderLine: { include: { item: true } } },
       })
       const totals = new Map<string, AllDaySummaryEntryView>()

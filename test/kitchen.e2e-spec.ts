@@ -49,8 +49,9 @@ interface TicketBody {
   orderId: string
   stationId: string | null
   stationName: string | null
-  status: 'queued' | 'bumped'
+  status: 'queued' | 'preparing' | 'bumped'
   firedAt: string
+  startedAt: string | null
   bumpedAt: string | null
   recallCount: number
   recalled: boolean
@@ -429,6 +430,127 @@ describe('/kitchen/v1 ticket domain, routing, and fire-on-send (e2e)', () => {
 
       const res = await authed(request(httpServer).post(`/kitchen/v1/tickets/${ticket?.id}/recall`), waiter.token).send()
       expect(res.status).toBe(409)
+    })
+  })
+
+  describe('start / preparing (CAP-2, issue #166)', () => {
+    async function fireOneTicket(waiter: { token: string }, tandoor: string, item: string, tenantId: string, outletId: string, tableId: string): Promise<{ orderId: string; ticket: TicketBody }> {
+      const orderId = await openOrder(outletId, tableId, waiter.token)
+      await addLine(orderId, item, waiter.token)
+      await fire(orderId, waiter.token)
+      const [ticket] = (await authed(request(httpServer).get(`/kitchen/v1/outlets/${outletId}/stations/${tandoor}/queue`), waiter.token)).body as TicketBody[]
+      if (!ticket) throw new Error('no ticket fired')
+      return { orderId, ticket }
+    }
+
+    it('moves a queued ticket to preparing with startedAt set, and it stays in the station queue', async () => {
+      const tenantId = await createTenant(prisma)
+      const outletId = await createOutlet(prisma, tenantId)
+      const tableId = await createTable(prisma, tenantId, outletId)
+      const waiter = await createStaff(prisma, tenantId, outletId, 'Asha')
+      const tandoor = await createStation(prisma, tenantId, outletId, 'Tandoor')
+      const item = await createItem(prisma, tenantId, 19000, { stationId: tandoor })
+      const { ticket } = await fireOneTicket(waiter, tandoor, item, tenantId, outletId, tableId)
+
+      const startRes = await authed(request(httpServer).post(`/kitchen/v1/tickets/${ticket.id}/start`), waiter.token).send()
+      expect(startRes.status).toBe(200)
+      const started = startRes.body as TicketBody
+      expect(started.status).toBe('preparing')
+      expect(started.startedAt).not.toBeNull()
+
+      const queue = (await authed(request(httpServer).get(`/kitchen/v1/outlets/${outletId}/stations/${tandoor}/queue`), waiter.token)).body as TicketBody[]
+      expect(queue.map((t) => t.id)).toEqual([ticket.id])
+      expect(queue[0]?.status).toBe('preparing')
+    })
+
+    it('a second start is idempotent (same startedAt, no new event)', async () => {
+      const tenantId = await createTenant(prisma)
+      const outletId = await createOutlet(prisma, tenantId)
+      const tableId = await createTable(prisma, tenantId, outletId)
+      const waiter = await createStaff(prisma, tenantId, outletId, 'Asha')
+      const tandoor = await createStation(prisma, tenantId, outletId, 'Tandoor')
+      const item = await createItem(prisma, tenantId, 19000, { stationId: tandoor })
+      const { ticket } = await fireOneTicket(waiter, tandoor, item, tenantId, outletId, tableId)
+
+      const first = (await authed(request(httpServer).post(`/kitchen/v1/tickets/${ticket.id}/start`), waiter.token).send()).body as TicketBody
+      const second = (await authed(request(httpServer).post(`/kitchen/v1/tickets/${ticket.id}/start`), waiter.token).send()).body as TicketBody
+      expect(second.status).toBe('preparing')
+      expect(second.startedAt).toBe(first.startedAt)
+
+      const events = await prisma.ticketEvent.findMany({ where: { ticketId: ticket.id, type: 'started' } })
+      expect(events).toHaveLength(1)
+    })
+
+    it('start then bump moves it straight to bumped and out of the queue', async () => {
+      const tenantId = await createTenant(prisma)
+      const outletId = await createOutlet(prisma, tenantId)
+      const tableId = await createTable(prisma, tenantId, outletId)
+      const waiter = await createStaff(prisma, tenantId, outletId, 'Asha')
+      const tandoor = await createStation(prisma, tenantId, outletId, 'Tandoor')
+      const item = await createItem(prisma, tenantId, 19000, { stationId: tandoor })
+      const { ticket } = await fireOneTicket(waiter, tandoor, item, tenantId, outletId, tableId)
+
+      await authed(request(httpServer).post(`/kitchen/v1/tickets/${ticket.id}/start`), waiter.token).send()
+      const bumpRes = await authed(request(httpServer).post(`/kitchen/v1/tickets/${ticket.id}/bump`), waiter.token).send()
+      expect(bumpRes.status).toBe(200)
+      expect((bumpRes.body as TicketBody).status).toBe('bumped')
+
+      const queue = (await authed(request(httpServer).get(`/kitchen/v1/outlets/${outletId}/stations/${tandoor}/queue`), waiter.token)).body as TicketBody[]
+      expect(queue).toHaveLength(0)
+    })
+
+    it('rejects starting a ticket that is already bumped', async () => {
+      const tenantId = await createTenant(prisma)
+      const outletId = await createOutlet(prisma, tenantId)
+      const tableId = await createTable(prisma, tenantId, outletId)
+      const waiter = await createStaff(prisma, tenantId, outletId, 'Asha')
+      const tandoor = await createStation(prisma, tenantId, outletId, 'Tandoor')
+      const item = await createItem(prisma, tenantId, 19000, { stationId: tandoor })
+      const { ticket } = await fireOneTicket(waiter, tandoor, item, tenantId, outletId, tableId)
+      await authed(request(httpServer).post(`/kitchen/v1/tickets/${ticket.id}/bump`), waiter.token).send()
+
+      const res = await authed(request(httpServer).post(`/kitchen/v1/tickets/${ticket.id}/start`), waiter.token).send()
+      expect(res.status).toBe(409)
+      expect((res.body as ErrorBody).error.code).toBe('conflict')
+    })
+
+    it('a preparing ticket still shows in the all-day summary and expo waiting-on', async () => {
+      const tenantId = await createTenant(prisma)
+      const outletId = await createOutlet(prisma, tenantId)
+      const tableId = await createTable(prisma, tenantId, outletId)
+      const waiter = await createStaff(prisma, tenantId, outletId, 'Asha')
+      const tandoor = await createStation(prisma, tenantId, outletId, 'Tandoor')
+      const item = await createItem(prisma, tenantId, 19000, { stationId: tandoor, shortName: 'Naan' })
+      const { orderId, ticket } = await fireOneTicket(waiter, tandoor, item, tenantId, outletId, tableId)
+
+      await authed(request(httpServer).post(`/kitchen/v1/tickets/${ticket.id}/start`), waiter.token).send()
+
+      const summary = (await authed(request(httpServer).get(`/kitchen/v1/outlets/${outletId}/all-day-summary`), waiter.token)).body as AllDaySummaryEntryBody[]
+      expect(summary).toEqual([{ itemId: item, itemName: 'Naan', quantity: 1 }])
+
+      const expo = (await authed(request(httpServer).get(`/kitchen/v1/outlets/${outletId}/expo`), waiter.token)).body as ExpoOrderBody[]
+      const order = expo.find((o) => o.orderId === orderId)
+      expect(order?.waitingOn.map((l) => l.itemId)).toEqual([item])
+      expect(order?.kitchenState).toBe('cooking')
+    })
+
+    it('recalling a ticket bumped after start returns it queued with startedAt null', async () => {
+      const tenantId = await createTenant(prisma)
+      const outletId = await createOutlet(prisma, tenantId)
+      const tableId = await createTable(prisma, tenantId, outletId)
+      const waiter = await createStaff(prisma, tenantId, outletId, 'Asha')
+      const tandoor = await createStation(prisma, tenantId, outletId, 'Tandoor')
+      const item = await createItem(prisma, tenantId, 19000, { stationId: tandoor })
+      const { ticket } = await fireOneTicket(waiter, tandoor, item, tenantId, outletId, tableId)
+
+      await authed(request(httpServer).post(`/kitchen/v1/tickets/${ticket.id}/start`), waiter.token).send()
+      await authed(request(httpServer).post(`/kitchen/v1/tickets/${ticket.id}/bump`), waiter.token).send()
+
+      const recallRes = await authed(request(httpServer).post(`/kitchen/v1/tickets/${ticket.id}/recall`), waiter.token).send()
+      expect(recallRes.status).toBe(200)
+      const recalled = recallRes.body as TicketBody
+      expect(recalled.status).toBe('queued')
+      expect(recalled.startedAt).toBeNull()
     })
   })
 
