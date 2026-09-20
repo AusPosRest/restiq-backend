@@ -1908,6 +1908,7 @@ model TokenNumberCounter {
 
 enum TicketStatus {
   queued
+  preparing
   bumped
 }
 
@@ -1931,6 +1932,7 @@ model Ticket {
   // queue poll needs it and the log is append-only anyway.
   recallCount Int          @default(0) @map("recall_count")
   firedAt     DateTime     @default(now()) @map("fired_at") @db.Timestamptz(6)
+  startedAt   DateTime?    @map("started_at") @db.Timestamptz(6)
   bumpedAt    DateTime?    @map("bumped_at") @db.Timestamptz(6)
   recalledAt  DateTime?    @map("recalled_at") @db.Timestamptz(6)
 
@@ -1982,6 +1984,7 @@ enum TicketEventType {
   recalled
   refired
   add_on_fired
+  started
 }
 
 // Append-only recall/bump/refire history (CAP-4's "bumped view retains it

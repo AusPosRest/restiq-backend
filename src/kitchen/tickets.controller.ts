@@ -39,6 +39,12 @@ export class KitchenController {
     return this.tickets.allDaySummary(staff, outletId)
   }
 
+  @Post('tickets/:ticketId/start')
+  @HttpCode(200)
+  start(@CurrentStaff() staff: PosPrincipal, @Param('ticketId') ticketId: string): Promise<TicketView> {
+    return this.tickets.start(staff, ticketId)
+  }
+
   @Post('tickets/:ticketId/bump')
   @HttpCode(200)
   bump(@CurrentStaff() staff: PosPrincipal, @Param('ticketId') ticketId: string): Promise<TicketView> {

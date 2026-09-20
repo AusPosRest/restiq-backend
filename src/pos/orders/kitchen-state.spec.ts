@@ -10,6 +10,10 @@ describe('deriveKitchenState', () => {
     expect(deriveKitchenState([{ status: 'bumped', bumpedAt: new Date() }, { status: 'queued', bumpedAt: null }], null)).toBe('cooking')
   })
 
+  it('any ticket preparing -> cooking, even alongside a bumped one (issue #166)', () => {
+    expect(deriveKitchenState([{ status: 'bumped', bumpedAt: new Date() }, { status: 'preparing', bumpedAt: null }], null)).toBe('cooking')
+  })
+
   it('all bumped, never served -> ready', () => {
     expect(deriveKitchenState([{ status: 'bumped', bumpedAt: new Date('2026-01-01T10:00:00Z') }], null)).toBe('ready')
   })
