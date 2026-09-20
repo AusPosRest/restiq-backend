@@ -50,7 +50,10 @@ export default tseslint.config(
               // NestJS module cycle (PosModule already imports GuestModule).
               // pos/payments has the same kind of scoped barrel for
               // confirmIntent, which the kiosk card payment reuses (issue #144).
-              group: ['**/pos/*', '!**/pos/index', '!**/pos/bills', '!**/pos/payments'],
+              // pos/orders has the same kind of scoped barrel for
+              // deriveKitchenState/KitchenState, which kitchen/tickets' expo
+              // reuses (issue #165).
+              group: ['**/pos/*', '!**/pos/index', '!**/pos/bills', '!**/pos/payments', '!**/pos/orders'],
               message: 'Import the pos module through its barrel (src/pos), or pos/bills / pos/payments through their scoped barrels',
             },
             {

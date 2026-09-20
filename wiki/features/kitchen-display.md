@@ -81,7 +81,8 @@ documented here verbatim.
   order with status `"sent"` that has at least one ticket, tickets
   re-consolidated per station with a `ready` flag (`every ticket at that
   station is bumped`) and a `waitingOn` panel (lines from every
-  still-queued ticket, voided lines excluded).
+  still-queued ticket, voided lines excluded). Also carries `kitchenState`
+  and `servedAt`, derived the same way as the POS `OrderView` (issue #165).
 - `GET /kitchen/v1/outlets/:outletId/bumped` -> `BumpedTicketView[]`
   (`TicketView & { recallHistory: string[] }`), most-recently-bumped first.
 - `GET /kitchen/v1/outlets/:outletId/all-day-summary` ->
