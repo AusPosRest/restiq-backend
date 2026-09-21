@@ -45,6 +45,7 @@ export class KitchenController {
   }
 
   @Post('tickets/:ticketId/start')
+  @RequirePermission('fire_kitchen')
   @HttpCode(200)
   start(@CurrentStaff() staff: PosPrincipal, @Param('ticketId') ticketId: string): Promise<TicketView> {
     return this.tickets.start(staff, ticketId)

@@ -70,6 +70,7 @@ export class PosOrdersController {
 
   // 204: nothing to return once the order is gone.
   @Delete('orders/:orderId')
+  @RequirePermission('take_orders')
   @HttpCode(204)
   release(@CurrentStaff() staff: PosPrincipal, @Param('orderId') orderId: string): Promise<void> {
     return this.orders.release(staff, orderId)
@@ -83,7 +84,9 @@ export class PosOrdersController {
 
   // kitchen-display/CAP-6 (issue #162): idempotent overwrite, same posture as
   // openOrClaimTable above - 200, not the framework's default 201.
+  // #169: the KDS expo marks food served too, so kitchen staff need it - fire_kitchen, not take_orders.
   @Post('orders/:orderId/served')
+  @RequirePermission('fire_kitchen')
   @HttpCode(200)
   markServed(@CurrentStaff() staff: PosPrincipal, @Param('orderId') orderId: string): Promise<OrderView> {
     return this.orders.markServed(staff, orderId)

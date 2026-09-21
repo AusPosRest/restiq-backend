@@ -131,9 +131,9 @@ async function createItemWithPrice(prisma: PrismaClient, tenantId: string, price
 }
 
 async function createStaffToken(prisma: PrismaClient, tenantId: string, outletId: string): Promise<string> {
-  const role = await prisma.role.create({ data: { tenantId, name: `Cashier-${uuidv7()}`, isSystem: false } })
+  const role = await prisma.role.upsert({ where: { tenantId_name: { tenantId, name: 'Cashier' } }, update: {}, create: { tenantId, name: 'Cashier', isSystem: true, isManager: false } })
   const staff = await prisma.staffUser.create({ data: { tenantId, roleId: role.id, name: 'Cashier' } })
-  return signPosToken({ id: staff.id, tenantId, outletId, name: 'Cashier' })
+  return signPosToken({ sessionVersion: 0, id: staff.id, tenantId, outletId, name: 'Cashier' })
 }
 
 describe('/guest/v1/kiosk kiosk ordering (e2e)', () => {
