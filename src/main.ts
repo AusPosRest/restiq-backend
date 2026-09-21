@@ -17,6 +17,15 @@ async function bootstrap(): Promise<void> {
   // Uploaded item photos travel inline as data:image URLs (issue #142, up to
   // ~280 KB of base64) - above Express's 100 KB JSON default.
   app.useBodyParser('json', { limit: '512kb' })
+  // restiq-backend#171: sign-in throttling keys on the client IP (req.ip).
+  // Behind a proxy that address is in X-Forwarded-For, which a client can
+  // also write itself - so trust exactly the proxy hops we run behind (Fly's
+  // edge = 1) and no more. Unset/0: use the socket address, ignore the header.
+  const trustProxyHops = Number(process.env.TRUST_PROXY_HOPS ?? 0)
+  if (!Number.isInteger(trustProxyHops) || trustProxyHops < 0) {
+    throw new Error('TRUST_PROXY_HOPS must be a whole number of proxy hops (0 = none)')
+  }
+  if (trustProxyHops > 0) app.set('trust proxy', trustProxyHops)
   // credentials: the operator's session cookie rides this same path.
   app.enableCors({ origin: webOrigin, credentials: true })
 
