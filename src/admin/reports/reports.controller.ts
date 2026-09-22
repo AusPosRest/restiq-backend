@@ -29,6 +29,27 @@ export class AdminReportsController {
     return this.reports.exportPaymentsCsv(owner, query)
   }
 
+  @Get('sales-summary/export')
+  @Header('Content-Type', 'text/csv')
+  @Header('Content-Disposition', 'attachment; filename="sales-summary.csv"')
+  exportSalesSummary(@CurrentOwner() owner: AdminPrincipal, @Query('format') format: string): Promise<string> {
+    return this.reports.exportSalesSummaryCsv(owner, format)
+  }
+
+  @Get('operations-summary/export')
+  @Header('Content-Type', 'text/csv')
+  @Header('Content-Disposition', 'attachment; filename="operations-summary.csv"')
+  exportOperationsSummary(@CurrentOwner() owner: AdminPrincipal, @Query('format') format: string): Promise<string> {
+    return this.reports.exportOperationsSummaryCsv(owner, format)
+  }
+
+  @Get('gst-bas/export')
+  @Header('Content-Type', 'text/csv')
+  @Header('Content-Disposition', 'attachment; filename="gst-bas.csv"')
+  exportGstBas(@CurrentOwner() owner: AdminPrincipal, @Query('format') format: string): Promise<string> {
+    return this.reports.exportGstBasCsv(owner, format)
+  }
+
   @Get('menu-catalogue/export')
   @Header('Content-Type', 'text/csv')
   @Header('Content-Disposition', 'attachment; filename="menu-catalogue.csv"')

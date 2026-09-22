@@ -269,31 +269,30 @@ built here, story by story.
 - **Intent:** an owner browses and exports Sales, Financial (GST/BAS-ready),
   Menu Engineering, Operations, Inventory, and Labour reports, and can pick
   an accounting tool to export summarised journals to.
-- **No real transactional reports yet - this is a deliberate decision, not
-  an oversight.** Same reality as CAP-8's dashboard: RESTIQ's POS Core Loop
-  (the surface that would generate `Order`/`Bill`/`Payment` rows) hasn't
-  been built, and no `Document`/`Z-report` immutable model exists either,
-  despite the SPEC's success criterion referencing one. Sales, Financial
-  (GST/BAS), Menu Engineering (by volume), Operations, Inventory, and
-  Labour-cost reports all ultimately depend on that transactional data.
-  Rather than fabricate report content or invent a shadow transactional
-  model to populate the screen, every one of those report types is listed
-  in the catalogue honestly, with `hasData: false`, the message "Available
-  once POS Core Loop is live", and `exportFormats: []` - nothing to export
-  yet. Wire real generation in when the POS Core Loop ships an
-  Order/Bill/Payment/Document model; the catalogue shape (`hasData`,
-  `message`, `exportFormats`) is designed to flip to real values without a
-  breaking change.
-- **Three report types ARE real today**, backed by tables that already exist
+- **Three report types still have no real data - a deliberate decision, not
+  an oversight.** RESTIQ's POS Core Loop (`Order`/`Bill`/`Tender`/
+  `CreditNote`) has since shipped, and issue #104 (Payments History) plus
+  issue #152 (Sales Summary, GST/BAS, Operations Summary) build real reports
+  on top of it - see below. **Menu Engineering**, **Inventory Summary**, and
+  **Labour Cost** still depend on data no capability writes yet (a per-item
+  cost/margin field, a stock/ingredient model, a wage-rate field), so those
+  three stay honestly `hasData: false`, `message: "Available once POS Core
+  Loop is live"`, `exportFormats: []` - nothing to export yet, never a
+  fabricated number. Wire real generation in once the underlying capability
+  ships; the catalogue shape (`hasData`, `message`, `exportFormats`) is
+  designed to flip to real values without a breaking change.
+- **Six report types ARE real today**, backed by tables that already exist
   and are already live-written by other capabilities:
   - **Menu Catalogue** (`hasData: true`) - CAP-4's `menu_categories` /
     `menu_items` / `item_prices`.
   - **Staff Roster** (`hasData: true`) - CAP-7's `staff_users` / `roles`.
   - **Payments History** (`hasData: true`, issue #104) - pos/CAP-7's
     `bills` / `tenders` / `credit_notes`, the first report built on real
-    transactional data. `Sales Summary` (an aggregated rollup, not a
-    transaction list) is unrelated and stays `hasData: false` pending its
-    own aggregation logic.
+    transactional data (a per-bill transaction list).
+  - **Sales Summary**, **GST/BAS Report**, **Operations Summary**
+    (`hasData: true`, issue #152) - aggregated daily rollups over the same
+    `bills`/`orders`/`credit_notes` tables. See below for each export's
+    shape.
 - **Built** (`src/admin/reports/`):
   - `GET /admin/v1/reports` -> `ReportCatalogueEntry[]`, each
     `{ key, name, category: "sales"|"financial"|"menu"|"operations"|
@@ -346,6 +345,26 @@ built here, story by story.
     Money columns are 2-dp major units; `tenders`/`credit_notes` flatten a
     variable number of rows into one `method=amount;method=amount` cell
     each, so a variable count never needs a variable number of columns.
+  - Issue #152's three summary exports are whole-tenant, whole-history CSVs
+    with no `outletId`/`from`/`to` filters (the catalogue card grid has no
+    date/outlet picker - same posture as the menu/staff exports above, not
+    the filterable Payments browse page). Each buckets finalised bills by
+    calendar day (UTC) and outlet name:
+    - `GET /admin/v1/reports/sales-summary/export?format=csv` ->
+      `date,outlet,bills,subtotal,discount,tax,total` - one row per
+      (day, outlet), bill count and the same `pricesIncludeTax`-aware total
+      formula `listPayments`'s `totalsFor()` uses. Not net of refunds (a
+      credit note doesn't reduce the day it was billed on).
+    - `GET /admin/v1/reports/gst-bas/export?format=csv` ->
+      `outlet,tax_label,rate_percent,bills,tax_collected` - each finalised
+      bill's own `taxBreakdown` snapshot (issue #103), summed by (outlet,
+      label, rate). "Collected" only, not a filed BAS return - there's no
+      purchase/expense model to source input tax credits from.
+    - `GET /admin/v1/reports/operations-summary/export?format=csv` ->
+      `date,outlet,orders,pos,qr,kiosk,discounted_bills,discount_total,
+      credit_notes,refunded_total` - order volume by `Order.source`, how
+      many bills carried a discount and for how much, and how many credit
+      notes (voids/refunds) were issued against that day's bills.
   - `GET /admin/v1/reports/export-destinations` -> a static
     `ExportDestinationView[]`, `{ key, name, status: "not_connected" }` for
     Tally, Xero, MYOB, Zoho Books, and QuickBooks. Every destination is
