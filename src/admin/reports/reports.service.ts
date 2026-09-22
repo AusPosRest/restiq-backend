@@ -1,18 +1,23 @@
 // CAP-9 reports catalogue. RESTIQ's POS Core Loop has since shipped
 // Order/Bill/Tender/CreditNote (pos/CAP-7, qr-self-order/CAP-5) - issue #104
-// adds the first report built on it, Payments History. GST/BAS, Menu
-// Engineering (by volume), Operations, Inventory, and Labour-cost still
-// depend on data no capability writes yet (a per-item cost/margin model, a
-// tax-registration-aware GST split, shift/labour rostering), so those stay
-// honestly hasData:false with an explanatory message and no export formats -
-// same "never present a fabricated number as current" posture as CAP-8's
-// dashboard (dashboard.service.ts).
+// added the first report built on it, Payments History; issue #152 adds
+// Sales Summary, GST/BAS, and Operations Summary the same way (whole-tenant
+// CSV rollups over Bill/Order/CreditNote, no filters - the catalogue card
+// grid has no date/outlet picker UI, so these export a report's full
+// history same as Menu Catalogue/Staff Roster do). Menu Engineering and
+// Labour Cost still depend on data no capability writes yet (a per-item
+// cost/margin model, a wage-rate field) - Inventory Summary needs a whole
+// new stock/ingredient subsystem. Those three stay honestly hasData:false
+// with an explanatory message and no export formats - same "never present a
+// fabricated number as current" posture as CAP-8's dashboard
+// (dashboard.service.ts).
 //
-// Three report types CAN be built from real data that already exists: a
-// menu catalogue export (CAP-4's menu_categories/menu_items/item_prices), a
-// staff roster export (CAP-7's staff_users/roles), and payments history
-// (pos/CAP-7's bills/tenders/credit_notes). All three are real, tenant-scoped
-// reads/CSV exports backed by live tables, not samples.
+// Six report types CAN be built from real data that already exists: a menu
+// catalogue export (CAP-4's menu_categories/menu_items/item_prices), a
+// staff roster export (CAP-7's staff_users/roles), payments history
+// (pos/CAP-7's bills/tenders/credit_notes), and (issue #152) sales summary,
+// GST/BAS, and operations summary - all real, tenant-scoped reads/CSV
+// exports backed by live tables, not samples.
 //
 // The accounting export destination list (Tally/Xero/MYOB/Zoho/QuickBooks)
 // is static and every destination is honestly "not_connected" - no OAuth/API
@@ -42,12 +47,12 @@ const PENDING_ON_POS_MESSAGE = 'Available once POS Core Loop is live'
 // hasData:true are backed by real tenant tables today; the rest depend on
 // transactional order/bill data that doesn't exist yet.
 const REPORT_CATALOGUE: ReportCatalogueEntry[] = [
-  { key: 'sales-summary', name: 'Sales Summary', category: 'sales', hasData: false, message: PENDING_ON_POS_MESSAGE, exportFormats: [] },
-  { key: 'gst-bas', name: 'GST/BAS Report', category: 'financial', hasData: false, message: PENDING_ON_POS_MESSAGE, exportFormats: [] },
+  { key: 'sales-summary', name: 'Sales Summary', category: 'sales', hasData: true, message: 'Daily bill counts and totals from your live POS', exportFormats: ['csv'] },
+  { key: 'gst-bas', name: 'GST/BAS Report', category: 'financial', hasData: true, message: 'GST collected by rate from your live POS (excludes input tax credits on purchases)', exportFormats: ['csv'] },
   { key: 'payments', name: 'Payments History', category: 'sales', hasData: true, message: 'Finalised bills, tenders, and credit notes from your live POS', exportFormats: ['csv'] },
   { key: 'menu-catalogue', name: 'Menu Catalogue', category: 'menu', hasData: true, message: 'Current categories, items, and prices from your live menu', exportFormats: ['csv'] },
   { key: 'menu-engineering', name: 'Menu Engineering', category: 'menu', hasData: false, message: PENDING_ON_POS_MESSAGE, exportFormats: [] },
-  { key: 'operations-summary', name: 'Operations Summary', category: 'operations', hasData: false, message: PENDING_ON_POS_MESSAGE, exportFormats: [] },
+  { key: 'operations-summary', name: 'Operations Summary', category: 'operations', hasData: true, message: 'Daily order volume by source, discounts, and voids from your live POS', exportFormats: ['csv'] },
   { key: 'inventory-summary', name: 'Inventory Summary', category: 'inventory', hasData: false, message: PENDING_ON_POS_MESSAGE, exportFormats: [] },
   { key: 'staff-roster', name: 'Staff Roster', category: 'labour', hasData: true, message: 'Current staff and their assigned roles', exportFormats: ['csv'] },
   { key: 'labour-cost', name: 'Labour Cost', category: 'labour', hasData: false, message: PENDING_ON_POS_MESSAGE, exportFormats: [] },
@@ -63,6 +68,13 @@ const EXPORT_DESTINATIONS: ExportDestinationView[] = [
 
 function formatMinor(minor: bigint): string {
   return (Number(minor) / 100).toFixed(2)
+}
+
+// Buckets sales-summary/operations-summary rows by calendar day (UTC, same
+// as every other timestamp these reports read) - a prototype-simple choice,
+// not timezone-aware to the outlet's own locale.
+function dateKey(finalizedAt: Date): string {
+  return finalizedAt.toISOString().slice(0, 10)
 }
 
 // Both exports currently only produce CSV (see each catalogue entry's
@@ -252,6 +264,186 @@ export class ReportsService {
       })
       const rows = staff.map((s) => [s.name, s.email ?? '', s.role.name, pinStatus(s)])
       return toCsv(['name', 'email', 'role', 'pin_status'], rows)
+    })
+  }
+
+  // Issue #152: one row per (day, outlet) across every finalised bill ever
+  // - no filters, same whole-history posture as the menu/staff exports
+  // above (the catalogue card has no date/outlet picker).
+  async exportSalesSummaryCsv(owner: AdminPrincipal, format: string): Promise<string> {
+    assertCsvFormat(format)
+    const plane = this.registry.planeFor(this.registry.homeRegion())
+    return plane.$transaction(async (tx) => {
+      await setTenantContext(tx, owner.tenantId)
+      const bills = await tx.bill.findMany({
+        where: { tenantId: owner.tenantId, status: 'finalized' },
+        select: { finalizedAt: true, subtotalMinor: true, discountMinor: true, taxMinor: true, pricesIncludeTax: true, outlet: { select: { name: true } } },
+        orderBy: [{ finalizedAt: 'asc' }],
+      })
+
+      interface Bucket {
+        outlet: string
+        bills: number
+        subtotalMinor: bigint
+        discountMinor: bigint
+        taxMinor: bigint
+        totalMinor: bigint
+      }
+      const buckets = new Map<string, Bucket>()
+      for (const bill of bills) {
+        const date = dateKey(bill.finalizedAt as Date)
+        const key = `${date}|${bill.outlet.name}`
+        const discount = bill.discountMinor ?? 0n
+        const bucket = buckets.get(key) ?? { outlet: bill.outlet.name, bills: 0, subtotalMinor: 0n, discountMinor: 0n, taxMinor: 0n, totalMinor: 0n }
+        bucket.bills += 1
+        bucket.subtotalMinor += bill.subtotalMinor
+        bucket.discountMinor += discount
+        bucket.taxMinor += bill.taxMinor
+        bucket.totalMinor += computeTotalMinor(bill.subtotalMinor, bill.taxMinor, discount, bill.pricesIncludeTax)
+        buckets.set(key, bucket)
+      }
+
+      const rows = [...buckets.entries()]
+        .sort(([a], [b]) => a.localeCompare(b))
+        .map(([key, b]) => [key.split('|')[0], b.outlet, b.bills.toString(), formatMinor(b.subtotalMinor), formatMinor(b.discountMinor), formatMinor(b.taxMinor), formatMinor(b.totalMinor)])
+
+      return toCsv(['date', 'outlet', 'bills', 'subtotal', 'discount', 'tax', 'total'], rows)
+    })
+  }
+
+  // Issue #152: one row per (day, outlet) - order volume by source
+  // (pos/qr/kiosk), how many bills carried a discount and for how much, and
+  // how many credit notes (voids/refunds) were issued against that day's
+  // bills. Same whole-history, no-filter posture as exportSalesSummaryCsv.
+  async exportOperationsSummaryCsv(owner: AdminPrincipal, format: string): Promise<string> {
+    assertCsvFormat(format)
+    const plane = this.registry.planeFor(this.registry.homeRegion())
+    return plane.$transaction(async (tx) => {
+      await setTenantContext(tx, owner.tenantId)
+      const bills = await tx.bill.findMany({
+        where: { tenantId: owner.tenantId, status: 'finalized' },
+        select: {
+          id: true,
+          finalizedAt: true,
+          discountMinor: true,
+          pricesIncludeTax: true,
+          outlet: { select: { name: true } },
+          order: { select: { source: true } },
+        },
+        orderBy: [{ finalizedAt: 'asc' }],
+      })
+
+      const pricesIncludeTaxByBillId = new Map(bills.map((b) => [b.id, b.pricesIncludeTax]))
+      const creditNotes = await tx.creditNote.findMany({
+        where: { originalBillId: { in: bills.map((b) => b.id) } },
+        select: { originalBillId: true, subtotalMinor: true, taxMinor: true },
+      })
+      const creditByBill = new Map<string, { count: number; refundedMinor: bigint }>()
+      for (const note of creditNotes) {
+        // Same per-bill pricesIncludeTax formula as totalsFor()'s refundedMinor above.
+        const pricesIncludeTax = pricesIncludeTaxByBillId.get(note.originalBillId) ?? false
+        const amount = pricesIncludeTax ? note.subtotalMinor : note.subtotalMinor + note.taxMinor
+        const entry = creditByBill.get(note.originalBillId) ?? { count: 0, refundedMinor: 0n }
+        entry.count += 1
+        entry.refundedMinor += amount
+        creditByBill.set(note.originalBillId, entry)
+      }
+
+      interface Bucket {
+        outlet: string
+        orders: number
+        pos: number
+        qr: number
+        kiosk: number
+        discountedBills: number
+        discountMinor: bigint
+        creditNotes: number
+        refundedMinor: bigint
+      }
+      const buckets = new Map<string, Bucket>()
+      for (const bill of bills) {
+        const date = dateKey(bill.finalizedAt as Date)
+        const key = `${date}|${bill.outlet.name}`
+        const bucket = buckets.get(key) ?? { outlet: bill.outlet.name, orders: 0, pos: 0, qr: 0, kiosk: 0, discountedBills: 0, discountMinor: 0n, creditNotes: 0, refundedMinor: 0n }
+        bucket.orders += 1
+        if (bill.order.source === 'pos') bucket.pos += 1
+        else if (bill.order.source === 'qr') bucket.qr += 1
+        else bucket.kiosk += 1
+        if (bill.discountMinor && bill.discountMinor > 0n) {
+          bucket.discountedBills += 1
+          bucket.discountMinor += bill.discountMinor
+        }
+        const credit = creditByBill.get(bill.id)
+        if (credit) {
+          bucket.creditNotes += credit.count
+          bucket.refundedMinor += credit.refundedMinor
+        }
+        buckets.set(key, bucket)
+      }
+
+      const rows = [...buckets.entries()]
+        .sort(([a], [b]) => a.localeCompare(b))
+        .map(([key, b]) => [
+          key.split('|')[0],
+          b.outlet,
+          b.orders.toString(),
+          b.pos.toString(),
+          b.qr.toString(),
+          b.kiosk.toString(),
+          b.discountedBills.toString(),
+          formatMinor(b.discountMinor),
+          b.creditNotes.toString(),
+          formatMinor(b.refundedMinor),
+        ])
+
+      return toCsv(['date', 'outlet', 'orders', 'pos', 'qr', 'kiosk', 'discounted_bills', 'discount_total', 'credit_notes', 'refunded_total'], rows)
+    })
+  }
+
+  // Issue #152: GST collected by (outlet, tax label, rate) from each bill's
+  // own taxBreakdown snapshot (issue #103) - "collected" only, not a filed
+  // BAS return, since there's no purchase/expense model to source input tax
+  // credits from (see the file header comment above and the catalogue
+  // entry's message).
+  async exportGstBasCsv(owner: AdminPrincipal, format: string): Promise<string> {
+    assertCsvFormat(format)
+    const plane = this.registry.planeFor(this.registry.homeRegion())
+    return plane.$transaction(async (tx) => {
+      await setTenantContext(tx, owner.tenantId)
+      const bills = await tx.bill.findMany({
+        where: { tenantId: owner.tenantId, status: 'finalized' },
+        select: { taxBreakdown: true, outlet: { select: { name: true } } },
+        orderBy: [{ finalizedAt: 'asc' }],
+      })
+
+      interface Bucket {
+        outlet: string
+        label: string
+        ratePercent: number
+        bills: number
+        taxMinor: bigint
+      }
+      const buckets = new Map<string, Bucket>()
+      for (const bill of bills) {
+        const lines = readTaxBreakdownLines(bill.taxBreakdown)
+        const seenThisBill = new Set<string>()
+        for (const line of lines) {
+          const key = `${bill.outlet.name}|${line.label}|${line.ratePercent}`
+          const bucket = buckets.get(key) ?? { outlet: bill.outlet.name, label: line.label, ratePercent: line.ratePercent, bills: 0, taxMinor: 0n }
+          bucket.taxMinor += BigInt(Math.round(line.amountMinor))
+          if (!seenThisBill.has(key)) {
+            bucket.bills += 1
+            seenThisBill.add(key)
+          }
+          buckets.set(key, bucket)
+        }
+      }
+
+      const rows = [...buckets.values()]
+        .sort((a, b) => a.outlet.localeCompare(b.outlet) || a.label.localeCompare(b.label))
+        .map((b) => [b.outlet, b.label, b.ratePercent.toString(), b.bills.toString(), formatMinor(b.taxMinor)])
+
+      return toCsv(['outlet', 'tax_label', 'rate_percent', 'bills', 'tax_collected'], rows)
     })
   }
 

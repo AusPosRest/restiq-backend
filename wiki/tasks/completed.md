@@ -1,5 +1,18 @@
 # Completed
 
+- **2026-09-23** - Reports catalogue: Sales Summary, GST/BAS, Operations Summary, issue #152
+  (partial - Z-report, Menu Engineering by volume, and live dashboard sales from the same
+  issue are not yet built). Three catalogue entries flip from `hasData:false` to `true`:
+  whole-tenant CSV rollups over the existing `bills`/`orders`/`credit_notes` tables, bucketed
+  by calendar day and outlet - `GET .../reports/sales-summary/export`, `.../gst-bas/export`
+  (tax collected by label/rate from each bill's `taxBreakdown` snapshot, not a filed BAS
+  return - no input-tax-credit data exists), `.../operations-summary/export` (order volume by
+  source, discounts, credit-note voids). No filters (the catalogue card grid has no
+  date/outlet picker), no schema change. Menu Engineering, Inventory Summary, and Labour Cost
+  stay pending - they need a per-item cost field, a stock model, and a wage-rate field
+  respectively, none of which exist yet. New `test/reports-summary.e2e-spec.ts`; typecheck/
+  lint clean. See [wiki/features/tenant-admin.md](../features/tenant-admin.md) (CAP-9).
+
 - **2026-09-22** - Shared sign-in throttling (issue #171, audit PROD-03):
   - Atomic, database-backed counters in `auth_attempts` (additive migration
     `20260922130000_auth_attempts`), counted before the secret is checked.
