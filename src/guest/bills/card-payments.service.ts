@@ -6,6 +6,8 @@
 //
 // Stripe calls never run inside a transaction holding the bill lock: plan (short tx) ->
 // Stripe -> write (short tx, re-checked under the lock). Refunds live in pos/bills.
+// #331: a new payment goes to the tenant's current Stripe world (the sandbox in Test mode with a sandbox
+// key) and records it in livemode; everything later about that payment uses the row's own mode.
 import { ConflictException, Injectable, Logger, NotFoundException } from '@nestjs/common'
 import { isUUID } from 'class-validator'
 import type Stripe from 'stripe'
@@ -13,7 +15,7 @@ import type { Prisma } from '../../generated/prisma/client'
 import { isUniqueViolation, loadBill, lockBill, refreshOpenBillTotals, toBillView } from '../../pos/bills'
 import { ACTIVE_INTENT_STATUSES, confirmIntent, failIntent, INTENT_INCLUDE, LATE_CAPTURE_REFUND_DUE, LATE_CAPTURE_REFUNDED } from '../../pos/payments'
 import type { IntentRow } from '../../pos/payments'
-import { GuestPrincipal, RegionRegistryService, StripeService, uuidv7 } from '../../platform'
+import { accountFor, GuestPrincipal, modeOf, RegionRegistryService, StripeMode, StripeService, uuidv7 } from '../../platform'
 import { setTenantContext } from '../tenant-context'
 import { CardPaymentStartView, GuestBillView, StartCardPaymentDto } from './bills.dtos'
 import { assertSessionActive, cardPaymentsFor, GuestBillsService, loadOrderForSession, providerUnavailable } from './bills.service'
@@ -40,12 +42,15 @@ interface Plan {
   shareId: string | null
   amountMinor: bigint
   currency: 'AUD' | 'INR'
+  mode: StripeMode
   accountId: string
   feeMinor: bigint
   /** An earlier attempt for the same target with the same amount, still active - hand it out again. */
   reuse: IntentRow | null
   /** An earlier attempt for the same target that can no longer be used - cancel it before a new one. */
   stale: IntentRow | null
+  /** #331: the stale attempt's account - of its own mode, which may predate a switch to Live. */
+  staleAccountId: string | null
 }
 
 @Injectable()
@@ -65,7 +70,7 @@ export class GuestCardPaymentsService {
   /** POST guest/v1/bills/:id/card-payment */
   async start(guest: GuestPrincipal, billId: string, dto: StartCardPaymentDto, retried = false): Promise<CardPaymentStartView> {
     const plan = await this.plane().$transaction((tx) => this.plan(tx, guest, billId, dto))
-    const stripe = this.stripe.client()
+    const stripe = this.stripe.client(plan.mode)
     const opts = { stripeAccount: plan.accountId }
 
     if (plan.reuse?.providerRef) {
@@ -73,7 +78,7 @@ export class GuestCardPaymentsService {
       if (pi.client_secret) return { intentId: plan.reuse.id, clientSecret: pi.client_secret, amountMinor: Number(plan.amountMinor), currency: plan.currency }
     }
     if (plan.stale) {
-      const settledMeanwhile = await this.cancelAtStripe(plan.stale, plan.accountId)
+      const settledMeanwhile = plan.staleAccountId !== null && (await this.cancelAtStripe(plan.stale, plan.staleAccountId))
       if (settledMeanwhile) return this.again(guest, billId, dto, retried)
       await this.plane().$transaction(async (tx) => {
         await setTenantContext(tx, plan.tenantId)
@@ -113,6 +118,7 @@ export class GuestCardPaymentsService {
             providerRef: pi.id,
             clientPayload: { payerPhone: dto.payerPhone ?? null },
             expiresAt: new Date(Date.now() + CARD_INTENT_TTL_MS),
+            livemode: plan.mode === 'live',
           },
         })
       })
@@ -133,7 +139,7 @@ export class GuestCardPaymentsService {
 
   /** POST guest/v1/card-payments/:intentId/sync - reads Stripe, never the client. Idempotent. */
   async sync(guest: GuestPrincipal, intentId: string): Promise<GuestBillView> {
-    const { providerRef, accountId, billId } = await this.plane().$transaction(async (tx) => {
+    const { providerRef, accountId, billId, mode } = await this.plane().$transaction(async (tx) => {
       await setTenantContext(tx, guest.tenantId)
       const row = isUUID(intentId) ? await tx.paymentIntent.findUnique({ where: { id: intentId } }) : null
       if (!row || row.tenantId !== guest.tenantId || row.provider !== 'stripe' || !row.providerRef) {
@@ -141,11 +147,11 @@ export class GuestCardPaymentsService {
       }
       const bill = await loadBill(tx, guest.tenantId, row.billId)
       await loadOrderForSession(tx, guest.tenantId, guest.sessionId, bill.orderId)
-      const account = await tx.tenantPaymentAccount.findUnique({ where: { tenantId: guest.tenantId } })
-      if (!account?.stripeAccountId) throw providerUnavailable()
-      return { providerRef: row.providerRef, accountId: account.stripeAccountId, billId: row.billId }
+      const accountId = accountFor(await tx.tenantPaymentAccount.findUnique({ where: { tenantId: guest.tenantId } }), modeOf(row)).accountId
+      if (!accountId) throw providerUnavailable()
+      return { providerRef: row.providerRef, accountId, billId: row.billId, mode: modeOf(row) }
     })
-    const pi = await this.stripe.client().paymentIntents.retrieve(providerRef, {}, { stripeAccount: accountId })
+    const pi = await this.stripe.client(mode).paymentIntents.retrieve(providerRef, {}, { stripeAccount: accountId })
     await this.applyStripeIntent(pi, accountId)
     return this.plane().$transaction(async (tx) => {
       await setTenantContext(tx, guest.tenantId)
@@ -158,8 +164,10 @@ export class GuestCardPaymentsService {
    * provably ours: its row's providerRef, amount, currency and the tenant's connected account all match.
    * succeeded -> settle; a failed attempt -> cancelled at Stripe, then the row failed (so it can never
    * succeed behind a failed row); canceled -> cancelled. Anything else changes nothing.
+   * #331: the account is matched against the row's own mode's account. `mode` (the Connect webhook: the
+   * world whose signing secret verified the event) must also be the row's mode.
    */
-  async applyStripeIntent(pi: Stripe.PaymentIntent, accountId: string): Promise<'applied' | 'ignored'> {
+  async applyStripeIntent(pi: Stripe.PaymentIntent, accountId: string, mode?: StripeMode): Promise<'applied' | 'ignored'> {
     const { tenantId, intentId } = pi.metadata
     if (!tenantId || !intentId || !isUUID(tenantId) || !isUUID(intentId)) return 'ignored'
     const failed = pi.status === 'requires_payment_method' && pi.last_payment_error != null
@@ -167,7 +175,7 @@ export class GuestCardPaymentsService {
     if (failed) {
       const row = await this.plane().$transaction(async (tx) => {
         await setTenantContext(tx, tenantId)
-        return this.matchingRow(tx, tenantId, intentId, pi, accountId)
+        return this.matchingRow(tx, tenantId, intentId, pi, accountId, mode)
       })
       if (!row || !(ACTIVE_INTENT_STATUSES as readonly string[]).includes(row.status)) return 'ignored'
       if (await this.cancelAtStripe(row, accountId)) return 'applied'
@@ -175,7 +183,7 @@ export class GuestCardPaymentsService {
 
     return this.plane().$transaction(async (tx) => {
       await setTenantContext(tx, tenantId)
-      const row = await this.matchingRow(tx, tenantId, intentId, pi, accountId)
+      const row = await this.matchingRow(tx, tenantId, intentId, pi, accountId, mode)
       if (!row) return 'ignored'
       if (pi.status === 'succeeded') {
         await this.settle(tx, tenantId, row)
@@ -195,11 +203,15 @@ export class GuestCardPaymentsService {
     })
   }
 
-  private async matchingRow(tx: Tx, tenantId: string, intentId: string, pi: Stripe.PaymentIntent, accountId: string): Promise<IntentRow | null> {
+  private async matchingRow(tx: Tx, tenantId: string, intentId: string, pi: Stripe.PaymentIntent, accountId: string, mode: StripeMode | undefined): Promise<IntentRow | null> {
     const row = await tx.paymentIntent.findUnique({ where: { id: intentId }, include: INTENT_INCLUDE })
     if (!row || row.tenantId !== tenantId || row.provider !== 'stripe' || row.providerRef !== pi.id) return null
+    if (mode && mode !== modeOf(row)) {
+      this.logger.error(`Stripe PaymentIntent ${pi.id} arrived as ${mode} but intent ${row.id} is ${modeOf(row)} - not settled`)
+      return null
+    }
     const account = await tx.tenantPaymentAccount.findUnique({ where: { tenantId } })
-    if (account?.stripeAccountId !== accountId || BigInt(pi.amount) !== row.amountMinor || pi.currency !== row.currency.toLowerCase()) {
+    if (accountFor(account, modeOf(row)).accountId !== accountId || BigInt(pi.amount) !== row.amountMinor || pi.currency !== row.currency.toLowerCase()) {
       this.logger.error(`Stripe PaymentIntent ${pi.id} does not match intent ${row.id} (account, amount or currency) - not settled`)
       return null
     }
@@ -211,7 +223,7 @@ export class GuestCardPaymentsService {
    * settled instead and true is returned (the caller's view of the bill is stale).
    */
   private async cancelAtStripe(row: IntentRow, accountId: string): Promise<boolean> {
-    const stripe = this.stripe.client()
+    const stripe = this.stripe.client(modeOf(row))
     const opts = { stripeAccount: accountId }
     if (!row.providerRef) return false
     try {
@@ -321,13 +333,15 @@ export class GuestCardPaymentsService {
     }
 
     const account = await tx.tenantPaymentAccount.findUniqueOrThrow({ where: { tenantId: guest.tenantId } })
+    // #331: cardPaymentsFor picked the account of the tenant's current mode - the sandbox one or the live one.
+    const mode: StripeMode = cardPayments.stripeAccountId === account.testStripeAccountId ? 'test' : 'live'
     const tenant = await tx.tenant.findUniqueOrThrow({ where: { id: guest.tenantId }, select: { country: true } })
     const previous = await tx.paymentIntent.findFirst({
       where: { billId, shareId, provider: 'stripe', status: { in: [...OPEN_STATUSES] } },
       include: INTENT_INCLUDE,
       orderBy: { createdAt: 'desc' },
     })
-    const reusable = previous !== null && previous.status !== 'expired' && previous.amountMinor === amountMinor
+    const reusable = previous !== null && previous.status !== 'expired' && previous.amountMinor === amountMinor && modeOf(previous) === mode
     if (reusable && dto.payerPhone) {
       await tx.paymentIntent.update({ where: { id: previous.id }, data: { clientPayload: { payerPhone: dto.payerPhone } } })
     }
@@ -338,10 +352,12 @@ export class GuestCardPaymentsService {
       shareId,
       amountMinor,
       currency: tenant.country === 'AU' ? 'AUD' : 'INR',
+      mode,
       accountId: cardPayments.stripeAccountId,
       feeMinor: applicationFeeMinor(amountMinor, account.feePercentBps, account.feeFixedMinor),
       reuse: reusable ? previous : null,
       stale: reusable ? null : previous,
+      staleAccountId: previous && !reusable ? accountFor(account, modeOf(previous)).accountId : null,
     }
   }
 }

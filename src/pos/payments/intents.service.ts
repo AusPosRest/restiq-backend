@@ -15,7 +15,7 @@ import Stripe from 'stripe'
 import type { Prisma } from '../../generated/prisma/client'
 import { applicationFeeMinor, GuestCardPaymentsService } from '../../guest'
 import { CardReadersService, CardReaderView } from '../../ops'
-import { paymentsSimulatorFor, PosPrincipal, RegionRegistryService, StripeService, stripeTestKey, tenantInTestMode, uuidv7 } from '../../platform'
+import { accountFor, modeOf, paymentsSimulatorFor, PosPrincipal, RegionRegistryService, StripeMode, stripeModeFor, StripeService, stripeTestKey, uuidv7 } from '../../platform'
 import { isUniqueViolation, loadBill, lockBill, refreshOpenBillTotals, toBillView } from '../bills'
 import { setTenantContext } from '../tenant-context'
 import { linkedPeripheral, queueFor } from '../device-routing'
@@ -42,14 +42,17 @@ async function loadIntent(tx: Tx, tenantId: string, intentId: string): Promise<I
 /**
  * #286: Stripe card readers take this outlet's card_terminal payments when the tenant is Live, its
  * Stripe account last read active, the server has a key, and the outlet has at least one reader.
- * Otherwise null - the simulated terminal, unchanged.
+ * Otherwise null - the simulated terminal, unchanged. #331: a Test-mode tenant does the same on the
+ * Stripe sandbox (its sandbox account and readers) when the server has a sandbox key.
  */
-export async function stripeTerminalFor(tx: Tx, tenantId: string, outletId: string): Promise<{ accountId: string; feePercentBps: number; feeFixedMinor: bigint } | null> {
-  if (!process.env.STRIPE_SECRET_KEY || (await tenantInTestMode(tx, tenantId))) return null
+export async function stripeTerminalFor(tx: Tx, tenantId: string, outletId: string): Promise<{ mode: StripeMode; accountId: string; feePercentBps: number; feeFixedMinor: bigint } | null> {
+  const mode = await stripeModeFor(tx, tenantId)
+  if (!mode || (mode === 'live' && !process.env.STRIPE_SECRET_KEY)) return null
   const account = await tx.tenantPaymentAccount.findUnique({ where: { tenantId } })
-  if (!account?.stripeAccountId || !account.cardPaymentsActive) return null
-  if ((await tx.cardReader.count({ where: { tenantId, outletId } })) === 0) return null
-  return { accountId: account.stripeAccountId, feePercentBps: account.feePercentBps, feeFixedMinor: account.feeFixedMinor }
+  const { accountId, cardPaymentsActive } = accountFor(account, mode)
+  if (!account || !accountId || !cardPaymentsActive) return null
+  if ((await tx.cardReader.count({ where: { tenantId, outletId, livemode: mode === 'live' } })) === 0) return null
+  return { mode, accountId, feePercentBps: account.feePercentBps, feeFixedMinor: account.feeFixedMinor }
 }
 
 const isStripeReaderIntent = (intent: Pick<IntentRow, 'provider' | 'rail'>): boolean => intent.provider === 'stripe' && intent.rail === 'card_terminal'
@@ -65,6 +68,7 @@ const READER_SWEEP_EVERY_MS = 30_000
 const TEST_CARD = { success: '4242424242424242', failure: '4000000000000002' } as const
 
 interface ReaderStart {
+  mode: StripeMode
   accountId: string
   feeMinor: bigint
   stripeReaderId: string
@@ -89,7 +93,7 @@ export class PaymentIntentsService implements OnModuleInit, OnModuleDestroy {
 
   // #327: same timer shape as SyncService's prune - a reader left asking for a card with no till watching is stopped.
   onModuleInit(): void {
-    if (process.env.NODE_ENV === 'test' || !process.env.STRIPE_SECRET_KEY) return
+    if (process.env.NODE_ENV === 'test' || (!process.env.STRIPE_SECRET_KEY && !process.env.STRIPE_TEST_SECRET_KEY)) return
     this.timer = setInterval(() => {
       void this.sweepOverdueReaderIntents().catch((error: unknown) => this.logger.error('Reader intent sweep failed', error instanceof Error ? error.message : error))
     }, READER_SWEEP_EVERY_MS)
@@ -196,7 +200,8 @@ export class PaymentIntentsService implements OnModuleInit, OnModuleDestroy {
 
       if (terminal) {
         if (!dto.readerId) throw new BadRequestException({ code: 'reader_required', message: 'Choose the card reader to take this payment on' })
-        const reader = await tx.cardReader.findFirst({ where: { id: dto.readerId, tenantId: staff.tenantId, outletId: bill.outletId } })
+        // #331: only a reader of the tenant's current Stripe world (a sandbox reader is not used once Live).
+        const reader = await tx.cardReader.findFirst({ where: { id: dto.readerId, tenantId: staff.tenantId, outletId: bill.outletId, livemode: terminal.mode === 'live' } })
         if (!reader) throw new NotFoundException({ code: 'not_found', message: 'No such card reader at this outlet' })
         // #328: one payment per reader - a second processPaymentIntent replaces the first on the reader while its till
         // keeps waiting. The reader row lock makes two tills sending to it at once take turns.
@@ -221,13 +226,14 @@ export class PaymentIntentsService implements OnModuleInit, OnModuleDestroy {
               clientPayload: { readerId: reader.id, readerLabel: reader.label },
               expiresAt: new Date(Date.now() + INTENT_TTL_MS),
               createdByStaffId: staff.id,
+              livemode: terminal.mode === 'live',
             },
             include: INTENT_INCLUDE,
           })
           return {
             view: toPaymentIntentView(intent),
             created: true,
-            start: { accountId: terminal.accountId, stripeReaderId: reader.stripeReaderId, feeMinor: applicationFeeMinor(BigInt(dto.amountMinor), terminal.feePercentBps, terminal.feeFixedMinor) },
+            start: { mode: terminal.mode, accountId: terminal.accountId, stripeReaderId: reader.stripeReaderId, feeMinor: applicationFeeMinor(BigInt(dto.amountMinor), terminal.feePercentBps, terminal.feeFixedMinor) },
           }
         } catch (error) {
           if (isUniqueViolation(error)) {
@@ -291,7 +297,7 @@ export class PaymentIntentsService implements OnModuleInit, OnModuleDestroy {
    * A Stripe refusal (reader offline or busy, ...) fails the intent with Stripe's message.
    */
   private async startOnReader(tenantId: string, view: PaymentIntentView, start: ReaderStart): Promise<PaymentIntentView> {
-    const stripe = this.stripe.client()
+    const stripe = this.stripe.client(start.mode)
     const opts = { stripeAccount: start.accountId }
     let pi: Stripe.PaymentIntent | null = null
     try {
@@ -336,14 +342,14 @@ export class PaymentIntentsService implements OnModuleInit, OnModuleDestroy {
     })
   }
 
-  /** The Stripe account and reader behind a Stripe reader intent (the reader may since have been removed). */
+  /** The Stripe account and reader behind a Stripe reader intent (the reader may since have been removed). #331: the account of the intent's own mode. */
   private async readerContext(tenantId: string, intent: IntentBase): Promise<{ accountId: string | null; stripeReaderId: string | null }> {
     const readerId = (intent.clientPayload as { readerId?: string } | null)?.readerId
     return this.plane().$transaction(async (tx) => {
       await setTenantContext(tx, tenantId)
       const account = await tx.tenantPaymentAccount.findUnique({ where: { tenantId } })
       const reader = readerId ? await tx.cardReader.findFirst({ where: { id: readerId, tenantId } }) : null
-      return { accountId: account?.stripeAccountId ?? null, stripeReaderId: reader?.stripeReaderId ?? null }
+      return { accountId: accountFor(account, modeOf(intent)).accountId, stripeReaderId: reader?.stripeReaderId ?? null }
     })
   }
 
@@ -359,7 +365,8 @@ export class PaymentIntentsService implements OnModuleInit, OnModuleDestroy {
     if (!isStripeReaderIntent(intent) || !intent.providerRef || !(isIntentActive(intent) || intent.status === 'expired')) return
     const { accountId, stripeReaderId } = await this.readerContext(tenantId, intent)
     if (!accountId) return
-    const stripe = this.stripe.client()
+    // #331: the intent's own mode, not the tenant's current one - a sandbox payment finishes on the sandbox after going Live.
+    const stripe = this.stripe.client(modeOf(intent))
     const opts = { stripeAccount: accountId }
     const pi = await stripe.paymentIntents.retrieve(intent.providerRef, {}, opts)
     if ((await this.cards.applyStripeIntent(pi, accountId)) === 'applied') return
@@ -384,7 +391,7 @@ export class PaymentIntentsService implements OnModuleInit, OnModuleDestroy {
    * #327: the reader is cleared only while it still holds this payment - it may since have been handed another.
    */
   private async cancelAtStripe(tenantId: string, intent: IntentBase, accountId: string, stripeReaderId: string | null): Promise<boolean> {
-    const stripe = this.stripe.client()
+    const stripe = this.stripe.client(modeOf(intent))
     const opts = { stripeAccount: accountId }
     if (!intent.providerRef) return false
     // A deleted reader or a failed read never blocks cancelling the PaymentIntent.
@@ -439,13 +446,14 @@ export class PaymentIntentsService implements OnModuleInit, OnModuleDestroy {
     const { terminal, rows, busy } = await this.plane().$transaction(async (tx) => {
       await setTenantContext(tx, staff.tenantId)
       const terminal = await stripeTerminalFor(tx, staff.tenantId, outletId)
-      const rows = terminal ? await tx.cardReader.findMany({ where: { tenantId: staff.tenantId, outletId }, include: { outlet: { select: { name: true } } }, orderBy: { createdAt: 'asc' } }) : []
+      // #331: only readers of the tenant's current Stripe world.
+      const rows = terminal ? await tx.cardReader.findMany({ where: { tenantId: staff.tenantId, outletId, livemode: terminal.mode === 'live' }, include: { outlet: { select: { name: true } } }, orderBy: { createdAt: 'asc' } }) : []
       // #328: readers another payment is waiting on.
       const busy = terminal ? await tx.paymentIntent.findMany({ where: { AND: [{ tenantId: staff.tenantId, outletId }, holdsReader()] }, select: { clientPayload: true } }) : []
       return { terminal, rows, busy }
     })
     const busyIds = new Set(busy.flatMap((intent) => (intent.clientPayload as { readerId?: string } | null)?.readerId ?? []))
-    return { readers: terminal ? await this.readers.views(terminal.accountId, rows, busyIds) : [] }
+    return { readers: terminal ? await this.readers.views(terminal.accountId, rows, busyIds, terminal.mode) : [] }
   }
 
   /** POST payment-intents/:id/cancel - idempotent on an already-over intent; refuses to cancel money that moved. */
@@ -540,16 +548,16 @@ export class PaymentIntentsService implements OnModuleInit, OnModuleDestroy {
 
   /**
    * #286: with a Stripe test key only (404 otherwise), taps Stripe's test card on the simulated reader -
-   * 4242... approves, 4000...0002 declines - then syncs like the settle screen's poll.
+   * 4242... approves, 4000...0002 declines - then syncs like the settle screen's poll. #331: or on a sandbox intent.
    */
   private async simulateOnReader(staff: PosPrincipal, intent: IntentRow, dto: SimulateIntentDto): Promise<PaymentIntentView> {
-    if (!stripeTestKey()) throw new NotFoundException({ code: 'not_found', message: 'No such payment intent' })
+    if (!stripeTestKey(modeOf(intent))) throw new NotFoundException({ code: 'not_found', message: 'No such payment intent' })
     if (intent.status === 'succeeded' && dto.outcome === 'success') return toPaymentIntentView(intent)
     if (intent.status === 'failed' && dto.outcome === 'failure') return toPaymentIntentView(intent)
     if (!isIntentActive(intent)) throw new ConflictException({ code: 'already_terminal', message: `This payment is already ${intent.status}` })
     const { accountId, stripeReaderId } = await this.readerContext(staff.tenantId, intent)
     if (!accountId || !stripeReaderId || !intent.providerRef) throw new ConflictException({ code: 'conflict', message: 'This payment is not on a card reader yet' })
-    await this.stripe.client().testHelpers.terminal.readers.presentPaymentMethod(
+    await this.stripe.client(modeOf(intent)).testHelpers.terminal.readers.presentPaymentMethod(
       stripeReaderId,
       { type: 'card_present', card_present: { number: TEST_CARD[dto.outcome] } },
       { stripeAccount: accountId },

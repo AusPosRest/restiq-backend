@@ -30,8 +30,9 @@ describe('stripeTerminalFor (the reader-required rule)', () => {
 
   it('a Live tenant with an active account and a reader at the outlet uses Stripe readers', async () => {
     const tx = fakeTx()
-    await expect(stripeTerminalFor(tx as never, TENANT, 'outlet-1')).resolves.toEqual({ accountId: 'acct_1', feePercentBps: 250, feeFixedMinor: 30n })
-    expect(tx.cardReader.count).toHaveBeenCalledWith({ where: { tenantId: TENANT, outletId: 'outlet-1' } })
+    await expect(stripeTerminalFor(tx as never, TENANT, 'outlet-1')).resolves.toEqual({ mode: 'live', accountId: 'acct_1', feePercentBps: 250, feeFixedMinor: 30n })
+    // #331: only readers of the tenant's current Stripe world count.
+    expect(tx.cardReader.count).toHaveBeenCalledWith({ where: { tenantId: TENANT, outletId: 'outlet-1', livemode: true } })
   })
 
   it('Test mode, an inactive account, no readers or no Stripe key keep the simulated terminal', async () => {

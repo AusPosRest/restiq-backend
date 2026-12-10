@@ -5,7 +5,7 @@
 import { BadRequestException, ConflictException, Injectable, Logger, NotFoundException } from '@nestjs/common'
 import Stripe from 'stripe'
 import type { Prisma } from '../../generated/prisma/client'
-import { ControlPlaneAuditService, OpsPrincipal, RegionRegistryService, StripeService, stripeTestKey } from '../../platform'
+import { accountFor, ControlPlaneAuditService, modeOf, OpsPrincipal, RegionRegistryService, StripeMode, stripeModeFor, StripeService, stripeTestKey } from '../../platform'
 import { CardReaderView, READER_COUNTRIES, READER_MODELS, ReaderPriceView, RegisterCardReaderDto, UpdateReaderPriceDto } from './card-readers.dtos'
 
 type Tx = Prisma.TransactionClient
@@ -96,27 +96,29 @@ export class CardReadersService {
   // ---- readers ------------------------------------------------------------
 
   async listForTenant(tenantId: string): Promise<{ readers: CardReaderView[] }> {
-    const { accountId, rows } = await this.plane().$transaction(async (tx) => {
+    const { mode, accountId, rows } = await this.plane().$transaction(async (tx) => {
       await setTenantContext(tx, tenantId)
       await requireTenant(tx, tenantId)
+      // #331: only the readers of the tenant's current Stripe world.
+      const mode = (await stripeModeFor(tx, tenantId)) ?? 'live'
       const account = await tx.tenantPaymentAccount.findUnique({ where: { tenantId } })
-      const rows = await tx.cardReader.findMany({ where: { tenantId }, include: READER_INCLUDE, orderBy: { createdAt: 'asc' } })
-      return { accountId: account?.stripeAccountId ?? null, rows }
+      const rows = await tx.cardReader.findMany({ where: { tenantId, livemode: mode === 'live' }, include: READER_INCLUDE, orderBy: { createdAt: 'asc' } })
+      return { mode, accountId: accountFor(account, mode).accountId, rows }
     })
-    return { readers: await this.views(accountId, rows) }
+    return { readers: await this.views(accountId, rows, undefined, mode) }
   }
 
   /**
    * Rows -> views, with live status from one Stripe list call. Stripe being unreachable reads as 'unknown', never an error.
    * #328: `busyIds` - readers a POS payment is waiting on (the POS list passes them; elsewhere none are busy).
    */
-  async views(accountId: string | null, rows: ReaderRow[], busyIds: ReadonlySet<string> = new Set()): Promise<CardReaderView[]> {
+  async views(accountId: string | null, rows: ReaderRow[], busyIds: ReadonlySet<string> = new Set(), mode: StripeMode = 'live'): Promise<CardReaderView[]> {
     if (rows.length === 0) return []
     let live = new Map<string, Stripe.Terminal.Reader>()
     if (accountId) {
       try {
         // ponytail: one page of 100 readers per account; paginate if a tenant ever has more.
-        const list = await this.stripe.client().terminal.readers.list({ limit: 100 }, { stripeAccount: accountId })
+        const list = await this.stripe.client(mode).terminal.readers.list({ limit: 100 }, { stripeAccount: accountId })
         live = new Map(list.data.map((reader) => [reader.id, reader]))
       } catch (error) {
         if (!(error instanceof Stripe.errors.StripeError)) throw error
@@ -144,25 +146,29 @@ export class CardReadersService {
    * racing first registrations keep one location.
    */
   async register(operator: OpsPrincipal, tenantId: string, dto: RegisterCardReaderDto): Promise<{ reader: CardReaderView }> {
-    if (SIMULATED_CODE.test(dto.registrationCode) && !stripeTestKey()) {
-      throw new BadRequestException({ code: 'validation_failed', message: 'Simulated readers can only be registered on a Stripe test key' })
-    }
-    const stripe = this.stripe.client()
     const plan = await this.plane().$transaction(async (tx) => {
       await setTenantContext(tx, tenantId)
       const tenant = await requireTenant(tx, tenantId)
-      const account = await tx.tenantPaymentAccount.findUnique({ where: { tenantId } })
-      if (!account?.stripeAccountId || !account.cardPaymentsActive) throw providerUnavailable()
+      // #331: on the tenant's current Stripe world - its sandbox account and location while in Test mode with a
+      // sandbox key (without one: live, as before).
+      const mode = (await stripeModeFor(tx, tenantId)) ?? 'live'
+      if (SIMULATED_CODE.test(dto.registrationCode) && !stripeTestKey(mode)) {
+        throw new BadRequestException({ code: 'validation_failed', message: 'Simulated readers can only be registered on a Stripe test key' })
+      }
+      const { accountId, cardPaymentsActive } = accountFor(await tx.tenantPaymentAccount.findUnique({ where: { tenantId } }), mode)
+      if (!accountId || !cardPaymentsActive) throw providerUnavailable()
       const outlet = await tx.outlet.findFirst({ where: { id: dto.outletId, tenantId, deletedAt: null } })
       if (!outlet) throw new NotFoundException({ code: 'not_found', message: 'No such outlet' })
-      if (!outlet.stripeTerminalLocationId && !dto.address) {
+      const locationId = mode === 'test' ? outlet.testStripeTerminalLocationId : outlet.stripeTerminalLocationId
+      if (!locationId && !dto.address) {
         throw new ConflictException({ code: 'address_required', message: "This outlet's first reader needs the outlet's street address" })
       }
-      return { tenant, accountId: account.stripeAccountId, outlet }
+      return { tenant, mode, accountId, outlet, locationId }
     })
+    const stripe = this.stripe.client(plan.mode)
     const opts = { stripeAccount: plan.accountId }
 
-    let locationId = plan.outlet.stripeTerminalLocationId
+    let locationId = plan.locationId
     if (!locationId && dto.address) {
       const location = await stripeRequest(() =>
         stripe.terminal.locations.create(
@@ -176,6 +182,10 @@ export class CardReadersService {
       )
       locationId = await this.plane().$transaction(async (tx) => {
         await setTenantContext(tx, tenantId)
+        if (plan.mode === 'test') {
+          await tx.outlet.updateMany({ where: { id: plan.outlet.id, testStripeTerminalLocationId: null }, data: { testStripeTerminalLocationId: location.id } })
+          return (await tx.outlet.findUniqueOrThrow({ where: { id: plan.outlet.id } })).testStripeTerminalLocationId
+        }
         await tx.outlet.updateMany({ where: { id: plan.outlet.id, stripeTerminalLocationId: null }, data: { stripeTerminalLocationId: location.id } })
         return (await tx.outlet.findUniqueOrThrow({ where: { id: plan.outlet.id } })).stripeTerminalLocationId
       })
@@ -189,7 +199,7 @@ export class CardReadersService {
       const row = await this.plane().$transaction(async (tx) => {
         await setTenantContext(tx, tenantId)
         const row = await tx.cardReader.create({
-          data: { tenantId, outletId: plan.outlet.id, stripeReaderId: reader.id, label: dto.label, deviceType: reader.device_type, serialNumber: reader.serial_number },
+          data: { tenantId, outletId: plan.outlet.id, stripeReaderId: reader.id, label: dto.label, deviceType: reader.device_type, serialNumber: reader.serial_number, livemode: plan.mode === 'live' },
           include: READER_INCLUDE,
         })
         await tx.auditEvent.create({
@@ -206,7 +216,10 @@ export class CardReadersService {
     }
   }
 
-  /** DELETE ops/v1/tenants/:id/card-readers/:readerId - removed at Stripe too (already gone there is fine). */
+  /**
+   * DELETE ops/v1/tenants/:id/card-readers/:readerId - removed at Stripe too (already gone there is fine).
+   * #331: at the reader's own Stripe world (its row's livemode), so a leftover sandbox reader can still be removed.
+   */
   async remove(operator: OpsPrincipal, tenantId: string, readerId: string, reason: string): Promise<void> {
     const { row, accountId } = await this.plane().$transaction(async (tx) => {
       await setTenantContext(tx, tenantId)
@@ -214,11 +227,11 @@ export class CardReadersService {
       const row = await tx.cardReader.findFirst({ where: { id: readerId, tenantId }, include: READER_INCLUDE })
       if (!row) throw new NotFoundException({ code: 'not_found', message: 'No such card reader' })
       const account = await tx.tenantPaymentAccount.findUnique({ where: { tenantId } })
-      return { row, accountId: account?.stripeAccountId ?? null }
+      return { row, accountId: accountFor(account, modeOf(row)).accountId }
     })
     if (accountId) {
       try {
-        await this.stripe.client().terminal.readers.del(row.stripeReaderId, {}, { stripeAccount: accountId })
+        await this.stripe.client(modeOf(row)).terminal.readers.del(row.stripeReaderId, {}, { stripeAccount: accountId })
       } catch (error) {
         if (!(error instanceof Stripe.errors.StripeInvalidRequestError && error.statusCode === 404)) throw error
       }

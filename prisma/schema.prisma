@@ -283,17 +283,19 @@ enum OutletType {
 }
 
 model Outlet {
-  id                       String     @id @default(uuid(7)) @db.Uuid
-  tenantId                 String     @map("tenant_id") @db.Uuid
-  brandId                  String     @map("brand_id") @db.Uuid
-  name                     String
-  address                  String
-  type                     OutletType
-  timezone                 String
-  createdAt                DateTime   @default(now()) @map("created_at") @db.Timestamptz(6)
-  deletedAt                DateTime?  @map("deleted_at") @db.Timestamptz(6)
+  id                           String     @id @default(uuid(7)) @db.Uuid
+  tenantId                     String     @map("tenant_id") @db.Uuid
+  brandId                      String     @map("brand_id") @db.Uuid
+  name                         String
+  address                      String
+  type                         OutletType
+  timezone                     String
+  createdAt                    DateTime   @default(now()) @map("created_at") @db.Timestamptz(6)
+  deletedAt                    DateTime?  @map("deleted_at") @db.Timestamptz(6)
   // #286: this outlet's Stripe Terminal Location on the tenant's connected account, made on first reader registration.
-  stripeTerminalLocationId String?    @map("stripe_terminal_location_id")
+  stripeTerminalLocationId     String?    @map("stripe_terminal_location_id")
+  // #331: the same, on the tenant's Stripe sandbox account (Test mode with a sandbox key).
+  testStripeTerminalLocationId String?    @map("test_stripe_terminal_location_id")
 
   tenant              Tenant               @relation(fields: [tenantId], references: [id])
   brand               Brand                @relation(fields: [brandId], references: [id])
@@ -1842,6 +1844,9 @@ model PaymentIntent {
   // null for the outlet-wide queue.
   targetDeviceId String?    @map("target_device_id") @db.Uuid
   targetDevice   Device?    @relation(fields: [targetDeviceId], references: [id], onDelete: SetNull)
+  // #331: false = made on the Stripe sandbox (a Test-mode tenant). Every later Stripe call for it
+  // (sync, cancel, refund) uses this, not the tenant's current mode.
+  livemode       Boolean    @default(true)
 
   @@unique([tenantId, clientKey])
   @@index([tenantId])
@@ -2227,15 +2232,18 @@ model SimulatedMessage {
 
 // #282: the restaurant's Stripe Connect account (v2 Accounts) and the platform's cut of its card payments.
 model TenantPaymentAccount {
-  tenantId           String   @id @map("tenant_id") @db.Uuid
-  stripeAccountId    String?  @unique @map("stripe_account_id")
-  allowedMethods     String[] @default(["card", "apple_pay", "google_pay"]) @map("allowed_methods")
-  feePercentBps      Int      @default(0) @map("fee_percent_bps")
-  feeFixedMinor      BigInt   @default(0) @map("fee_fixed_minor")
+  tenantId               String   @id @map("tenant_id") @db.Uuid
+  stripeAccountId        String?  @unique @map("stripe_account_id")
+  allowedMethods         String[] @default(["card", "apple_pay", "google_pay"]) @map("allowed_methods")
+  feePercentBps          Int      @default(0) @map("fee_percent_bps")
+  feeFixedMinor          BigInt   @default(0) @map("fee_fixed_minor")
   // #284: last known Stripe card_payments capability, refreshed by the ops Payments tab - guest bill reads use this, never Stripe.
-  cardPaymentsActive Boolean  @default(false) @map("card_payments_active")
-  createdAt          DateTime @default(now()) @map("created_at") @db.Timestamptz(6)
-  updatedAt          DateTime @updatedAt @map("updated_at") @db.Timestamptz(6)
+  cardPaymentsActive     Boolean  @default(false) @map("card_payments_active")
+  // #331: the tenant's separate Stripe sandbox account, used while it is in Test mode (see accountFor).
+  testStripeAccountId    String?  @unique @map("test_stripe_account_id")
+  testCardPaymentsActive Boolean  @default(false) @map("test_card_payments_active")
+  createdAt              DateTime @default(now()) @map("created_at") @db.Timestamptz(6)
+  updatedAt              DateTime @updatedAt @map("updated_at") @db.Timestamptz(6)
 
   tenant Tenant @relation(fields: [tenantId], references: [id])
 
@@ -2266,6 +2274,8 @@ model CardReader {
   // Stripe's device_type, e.g. stripe_s700, bbpos_wisepos_e, simulated_wisepos_e.
   deviceType     String   @map("device_type")
   serialNumber   String   @map("serial_number")
+  // #331: false = registered on the tenant's Stripe sandbox account.
+  livemode       Boolean  @default(true)
   createdAt      DateTime @default(now()) @map("created_at") @db.Timestamptz(6)
 
   tenant Tenant @relation(fields: [tenantId], references: [id])

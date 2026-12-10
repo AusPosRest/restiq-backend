@@ -268,7 +268,8 @@ describe('StripeConnectWebhookController (#284)', () => {
   it('settles a signed payment_intent event from a connected account', async () => {
     const body = event('payment_intent.succeeded', 'acct_1')
     await expect(controller.receive(req(body), sign(body))).resolves.toEqual({ received: true, result: 'applied' })
-    expect(apply).toHaveBeenCalledWith(expect.objectContaining({ id: 'pi_1' }), 'acct_1')
+    // #331: verified by the live Connect secret -> the live world.
+    expect(apply).toHaveBeenCalledWith(expect.objectContaining({ id: 'pi_1' }), 'acct_1', 'live')
   })
 
   it('ignores other events and events without an account', async () => {

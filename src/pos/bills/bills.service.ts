@@ -35,7 +35,7 @@
 // floated ("any discount over 20%") - see DISCOUNT_THRESHOLD_FRACTION.
 import { BadGatewayException, BadRequestException, ConflictException, ForbiddenException, Injectable, NotFoundException } from '@nestjs/common'
 import Stripe from 'stripe'
-import { ManagerApproval, ManagerAuthService, PosPrincipal, RegionRegistryService, roleHasPermission, StripeService, uuidv7 } from '../../platform'
+import { accountFor, ManagerApproval, ManagerAuthService, modeOf, PosPrincipal, RegionRegistryService, roleHasPermission, StripeService, uuidv7 } from '../../platform'
 import type { Replay } from '../sync/replay'
 import { setTenantContext } from '../tenant-context'
 import { linkedPeripheral, queueFor } from '../device-routing'
@@ -671,10 +671,11 @@ export class BillsService {
       if (intent.failureReason === LATE_CAPTURE_REFUNDED) return view
 
       if (intent.provider === 'stripe' && intent.providerRef) {
-        const stripeAccount = (await tx.tenantPaymentAccount.findUnique({ where: { tenantId: staff.tenantId } }))?.stripeAccountId
+        // #331: the payment's own Stripe world - a sandbox payment refunds on the sandbox after going Live.
+        const stripeAccount = accountFor(await tx.tenantPaymentAccount.findUnique({ where: { tenantId: staff.tenantId } }), modeOf(intent)).accountId
         if (!stripeAccount) throw refundFailed('This restaurant has no card payment account to refund from')
         try {
-          const stripe = this.stripe.client()
+          const stripe = this.stripe.client(modeOf(intent))
           const pi = await stripe.paymentIntents.retrieve(intent.providerRef, { expand: ['latest_charge'] }, { stripeAccount })
           const charge = typeof pi.latest_charge === 'object' ? pi.latest_charge : null
           const remaining = pi.amount_received - (charge?.amount_refunded ?? 0)
@@ -719,21 +720,26 @@ export class BillsService {
    * fullest first, split over several only when one can't cover it. Ceiling: a split refund is several
    * Stripe refunds - if a later one fails, the earlier ones stand while this credit note is not written
    * (a retry sees the smaller refundable balance). Record refunds per tender if that ever bites.
+   * #331: each payment refunds in its own Stripe world (its row's livemode) - a sandbox payment stays
+   * refundable on the sandbox after the restaurant goes Live.
    */
   private async refundToCard(tx: Prisma.TransactionClient, tenantId: string, billId: string, creditNoteId: string, amountMinor: bigint): Promise<void> {
-    const intents = await tx.paymentIntent.findMany({ where: { billId, provider: 'stripe', rail: { in: ['card_online', 'card_terminal'] }, tender: { isNot: null } }, orderBy: { createdAt: 'asc' } })
-    const refs = intents.flatMap((i) => (i.providerRef ? [i.providerRef] : []))
-    if (refs.length === 0 || amountMinor <= 0n) return
-    const stripeAccount = (await tx.tenantPaymentAccount.findUnique({ where: { tenantId } }))?.stripeAccountId
-    if (!stripeAccount) throw refundFailed('This restaurant has no card payment account to refund from')
+    const intents = (await tx.paymentIntent.findMany({ where: { billId, provider: 'stripe', rail: { in: ['card_online', 'card_terminal'] }, tender: { isNot: null } }, orderBy: { createdAt: 'asc' } })).filter((i) => i.providerRef)
+    if (intents.length === 0 || amountMinor <= 0n) return
+    const account = await tx.tenantPaymentAccount.findUnique({ where: { tenantId } })
+    const targets = intents.map((i) => {
+      const stripeAccount = accountFor(account, modeOf(i)).accountId
+      if (!stripeAccount) throw refundFailed('This restaurant has no card payment account to refund from')
+      return { ref: i.providerRef!, mode: modeOf(i), stripeAccount }
+    })
     try {
-      const stripe = this.stripe.client()
       const payments = await Promise.all(
-        refs.map(async (ref) => {
+        targets.map(async ({ ref, mode, stripeAccount }) => {
+          const stripe = this.stripe.client(mode)
           const pi = await stripe.paymentIntents.retrieve(ref, { expand: ['latest_charge'] }, { stripeAccount })
           const charge = typeof pi.latest_charge === 'object' ? pi.latest_charge : null
           // Stripe refuses refund_application_fee on a charge that carried no platform fee (fee 0).
-          return { id: pi.id, refundable: BigInt(pi.amount_received - (charge?.amount_refunded ?? 0)), hadFee: (pi.application_fee_amount ?? 0) > 0 }
+          return { id: pi.id, stripe, stripeAccount, refundable: BigInt(pi.amount_received - (charge?.amount_refunded ?? 0)), hadFee: (pi.application_fee_amount ?? 0) > 0 }
         }),
       )
       payments.sort((a, b) => (b.refundable > a.refundable ? 1 : b.refundable < a.refundable ? -1 : 0))
@@ -744,9 +750,9 @@ export class BillsService {
         if (due === 0n) break
         const part = payment.refundable < due ? payment.refundable : due
         if (part === 0n) continue
-        await stripe.refunds.create(
+        await payment.stripe.refunds.create(
           { payment_intent: payment.id, amount: Number(part), ...(payment.hadFee ? { refund_application_fee: true } : {}), metadata: { creditNoteId } },
-          { stripeAccount, idempotencyKey: i === 0 ? creditNoteId : `${creditNoteId}:${payment.id}` },
+          { stripeAccount: payment.stripeAccount, idempotencyKey: i === 0 ? creditNoteId : `${creditNoteId}:${payment.id}` },
         )
         due -= part
       }

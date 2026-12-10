@@ -56,6 +56,7 @@ export function toPaymentIntentView(intent: IntentRow): PaymentIntentView {
     tenderId: intent.tender?.id ?? null,
     readerId: client.readerId ?? null,
     readerLabel: client.readerLabel ?? null,
+    livemode: intent.livemode,
   }
 }
 

@@ -438,6 +438,9 @@ describe('/ops/v1/tenants/:tenantId/subscription (e2e)', () => {
         feePercentBps: 0,
         feeFixedMinor: '0',
         currency: 'INR',
+        // #331: no sandbox key on this server.
+        mode: 'live',
+        sandboxAvailable: false,
       })
     })
 

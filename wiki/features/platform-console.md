@@ -259,6 +259,21 @@ Contract: `stripe-readers-contract.md` (web #429). Stacked on #282 (connected ac
 - Known ceiling: the POS has no per-bill "active intent" read, so a reloaded till can't resume a waiting
   reader payment; it sees 409 `intent_active` until the intent ends or is cancelled.
 
+## #331 - Stripe sandbox for Test-mode restaurants
+
+- **Keys:** `STRIPE_TEST_SECRET_KEY` (`sk_test_` only - `StripeService.client('test')` refuses anything else),
+  `STRIPE_TEST_PUBLISHABLE_KEY` (phone), `STRIPE_TEST_CONNECT_WEBHOOK_SECRET` (sandbox Connect endpoint, same path).
+- **Which mode** (`platform/tenant-mode.ts`): `stripeModeFor` = `live` when Live, `test` in Test mode with the
+  sandbox key, `null` in Test mode without it (simulator, as before; ops Payments and readers then use the live
+  account, as before). New things take it: POS reader intents (`stripeTerminalFor`), phone card payments
+  (`cardPaymentsFor`), reader register/list, the connected account and onboarding link. Existing rows keep
+  theirs (`modeOf(row)`): sync, cancel, simulate, the overdue sweep, late captures, `refund` / `refund-due`,
+  reader removal. `accountFor(row, mode)` picks `stripe_account_id` or `test_stripe_account_id`.
+- **Webhook:** live Connect secret first, then the sandbox one; the secret that verified is the mode, and
+  `event.livemode` must agree (a sandbox event on the live secret passes only when the main key is itself a test key, as in dev).
+- **Going Live** (operator, `POST /ops/v1/tenants/:id/mode`) deletes nothing: sandbox readers drop out of the
+  lists, the restaurant onboards its live account and registers readers again.
+
 
 ## #314 - Service mode (operator opens a restaurant's owner console)
 
