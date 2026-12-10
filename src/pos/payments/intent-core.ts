@@ -13,6 +13,8 @@ type Tx = Prisma.TransactionClient
 
 /** failureReason on a succeeded intent whose capture landed on an already-settled bill - the money must go back (SE-28). */
 export const LATE_CAPTURE_REFUND_DUE = 'late_capture_refund_due'
+/** #329: failureReason once staff refunded that capture from the till - off the refunds-due list for good. */
+export const LATE_CAPTURE_REFUNDED = 'late_capture_refunded'
 
 export const ACTIVE_INTENT_STATUSES = ['created', 'pending'] as const
 

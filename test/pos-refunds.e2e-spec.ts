@@ -8,14 +8,17 @@
 //    5% placeholder tax rate (bills.service.ts's TAX_RATE_PLACEHOLDER_PERCENT)
 //  - a refund attempt against a still-open (non-finalized) Bill is rejected
 //  - cross-tenant isolation (404, not leaked data)
+//  - #329: refunding a late-captured card payment from the till; #330: a custom (goodwill) amount
+// Stripe is a fake (StripeService overridden) - nothing here reaches Stripe.
 import { INestApplication } from '@nestjs/common'
 import { Test } from '@nestjs/testing'
 import * as argon2 from 'argon2'
+import Stripe from 'stripe'
 import request from 'supertest'
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from 'vitest'
 import { AppModule } from '../src/app.module'
 import { createPrismaClient, PrismaClient } from '../src/db/client'
-import { signPosToken, uuidv7 } from '../src/platform'
+import { signPosToken, StripeService, uuidv7 } from '../src/platform'
 
 interface ErrorBody {
   error: { code: string; message: string }
@@ -66,6 +69,25 @@ interface CreditNoteBody {
   method: string | null
   createdAt: string
   lines: CreditNoteLineBody[]
+}
+
+/** #329/#330: just enough of Stripe for card refunds, recording every refund. */
+class FakeStripe {
+  readonly payments = new Map<string, { amount_received: number; amount_refunded: number; application_fee_amount: number | null }>()
+  readonly refundCalls: [Record<string, unknown>, Record<string, unknown>][] = []
+  readonly paymentIntents = {
+    retrieve: (id: string) => {
+      const p = this.payments.get(id)!
+      return Promise.resolve({ id, amount_received: p.amount_received, application_fee_amount: p.application_fee_amount, latest_charge: { amount_refunded: p.amount_refunded } })
+    },
+  }
+  readonly refunds = {
+    create: (params: { payment_intent: string; amount: number }, options: Record<string, unknown>) => {
+      this.refundCalls.push([params, options])
+      this.payments.get(params.payment_intent)!.amount_refunded += params.amount
+      return Promise.resolve({ id: `re_${this.refundCalls.length}` })
+    },
+  }
 }
 
 async function wipe(prisma: PrismaClient): Promise<void> {
@@ -127,6 +149,7 @@ async function wipe(prisma: PrismaClient): Promise<void> {
   await prisma.checklistProgress.deleteMany()
   await prisma.tenantCapability.deleteMany()
   await prisma.tenantTaxRegistration.deleteMany()
+  await prisma.tenantPaymentAccount.deleteMany()
   await prisma.auditEvent.deleteMany()
   await prisma.tenant.deleteMany()
   await prisma.tenantRegistryEntry.deleteMany()
@@ -199,10 +222,14 @@ describe('/pos/v1 refunds and adjustments (e2e)', () => {
   let app: INestApplication
   let prisma: PrismaClient
   let httpServer: Parameters<typeof request>[0]
+  let stripe: FakeStripe
 
   beforeAll(async () => {
     prisma = createPrismaClient()
-    const moduleRef = await Test.createTestingModule({ imports: [AppModule] }).compile()
+    const moduleRef = await Test.createTestingModule({ imports: [AppModule] })
+      .overrideProvider(StripeService)
+      .useValue({ client: () => stripe })
+      .compile()
     app = moduleRef.createNestApplication()
     await app.init()
     httpServer = app.getHttpServer() as Parameters<typeof request>[0]
@@ -218,6 +245,7 @@ describe('/pos/v1 refunds and adjustments (e2e)', () => {
 
   beforeEach(async () => {
     await wipe(prisma)
+    stripe = new FakeStripe()
   })
 
   function authed(req: request.Test, token: string): request.Test {
@@ -761,6 +789,263 @@ describe('/pos/v1 refunds and adjustments (e2e)', () => {
       const outletId = await createOutlet(prisma, tenantId)
       const { billId, cashierToken, managerPin } = await setUpFinalizedBill(tenantId, outletId, 10000, { quantity: 1, tenders: () => [{ method: 'cash', amountMinor: 10000 }] })
       expect(await refundNote(billId, cashierToken, managerPin)).toMatchObject({ subtotalMinor: 10000, taxMinor: 0, totalMinor: 10000 })
+    })
+  })
+
+  // #329: a card payment captured after its bill was settled another way, refunded from the till.
+  describe('refund a late-captured card payment (#329)', () => {
+    async function lateCapture(tenantId: string, outletId: string, billId: string, opts: { provider?: 'stripe' | 'simulated'; failureReason?: string | null; fee?: number } = {}) {
+      const providerRef = opts.provider === 'simulated' ? null : `pi_late_${uuidv7()}`
+      if (providerRef) stripe.payments.set(providerRef, { amount_received: 21000, amount_refunded: 0, application_fee_amount: opts.fee ?? null })
+      return prisma.paymentIntent.create({
+        data: {
+          tenantId,
+          outletId,
+          billId,
+          rail: 'card_terminal',
+          provider: opts.provider ?? 'stripe',
+          providerRef,
+          amountMinor: 21000n,
+          currency: 'INR',
+          status: 'succeeded',
+          clientKey: uuidv7(),
+          clientPayload: {},
+          failureReason: opts.failureReason === undefined ? 'late_capture_refund_due' : opts.failureReason,
+          expiresAt: new Date(),
+          succeededAt: new Date(),
+        },
+      })
+    }
+    async function setUp(opts: Parameters<typeof lateCapture>[3] = {}) {
+      const tenantId = await createTenant(prisma)
+      const outletId = await createOutlet(prisma, tenantId)
+      await prisma.tenantPaymentAccount.create({ data: { tenantId, stripeAccountId: `acct_${tenantId.slice(-8)}` } })
+      const set = await setUpFinalizedBill(tenantId, outletId, 10000)
+      const intent = await lateCapture(tenantId, outletId, set.billId, opts)
+      return { tenantId, outletId, intent, ...set }
+    }
+    const refundDue = (id: string, token: string, body: Record<string, unknown>) => authed(request(httpServer).post(`/pos/v1/payment-intents/${id}/refund-due`), token).send(body)
+    const refundsDue = async (outletId: string, token: string) => ((await authed(request(httpServer).get(`/pos/v1/outlets/${outletId}/payments`), token).expect(200)).body as { refundsDue: { id: string }[] }).refundsDue
+
+    it('refunds the whole capture at Stripe once, marks it refunded, audits it and drops it from refundsDue; a repeat is a no-op 200', async () => {
+      const { tenantId, outletId, billId, intent, cashierToken, managerPin } = await setUp({ fee: 60 })
+      expect((await refundsDue(outletId, cashierToken)).map((r) => r.id)).toEqual([intent.id])
+
+      const res = await refundDue(intent.id, cashierToken, { managerPin, reason: 'Paid twice' })
+      expect(res.status).toBe(200)
+      expect(res.body).toEqual({ id: intent.id, billId, amountMinor: 21000, refunded: true })
+      expect(stripe.refundCalls).toEqual([
+        [
+          { payment_intent: intent.providerRef, amount: 21000, refund_application_fee: true, metadata: { paymentIntentId: intent.id, reason: 'Paid twice' } },
+          { stripeAccount: `acct_${tenantId.slice(-8)}`, idempotencyKey: `refund-due:${intent.id}` },
+        ],
+      ])
+      expect((await prisma.paymentIntent.findUniqueOrThrow({ where: { id: intent.id } })).failureReason).toBe('late_capture_refunded')
+      const manager = await prisma.staffUser.findFirstOrThrow({ where: { tenantId, name: 'Meera Manager' } })
+      const audit = await prisma.auditEvent.findMany({ where: { tenantId, action: 'payment.late_capture_refunded' } })
+      expect(audit).toHaveLength(1)
+      expect(audit[0]).toMatchObject({ approverId: manager.id, actorEmail: 'Asha' })
+      expect(audit[0].reason).toContain('21000 INR')
+      expect(audit[0].reason).toContain('Paid twice')
+      expect(await refundsDue(outletId, cashierToken)).toEqual([])
+
+      const again = await refundDue(intent.id, cashierToken, { managerPin, reason: 'Paid twice' })
+      expect(again.status).toBe(200)
+      expect(again.body).toEqual(res.body)
+      expect(stripe.refundCalls).toHaveLength(1)
+      expect(await prisma.auditEvent.count({ where: { tenantId, action: 'payment.late_capture_refunded' } })).toBe(1)
+      // No credit note: the money was never a tender on the bill.
+      expect(await prisma.creditNote.count({ where: { originalBillId: billId } })).toBe(0)
+    })
+
+    it('refunds only what is left at Stripe, and with nothing left just records it; no fee flag on a fee-free charge', async () => {
+      const partly = await setUp()
+      stripe.payments.get(partly.intent.providerRef!)!.amount_refunded = 1000
+      await refundDue(partly.intent.id, partly.cashierToken, { managerPin: partly.managerPin, reason: 'Paid twice' }).expect(200)
+      expect(stripe.refundCalls[0][0]).toEqual({ payment_intent: partly.intent.providerRef, amount: 20000, metadata: { paymentIntentId: partly.intent.id, reason: 'Paid twice' } })
+
+      await wipe(prisma)
+      stripe = new FakeStripe()
+      const done = await setUp()
+      stripe.payments.get(done.intent.providerRef!)!.amount_refunded = 21000
+      await refundDue(done.intent.id, done.cashierToken, { managerPin: done.managerPin, reason: 'Refunded on the dashboard' }).expect(200)
+      expect(stripe.refundCalls).toEqual([])
+      expect((await prisma.paymentIntent.findUniqueOrThrow({ where: { id: done.intent.id } })).failureReason).toBe('late_capture_refunded')
+    })
+
+    it('a simulated capture makes no provider call', async () => {
+      const { intent, cashierToken, managerPin } = await setUp({ provider: 'simulated' })
+      await refundDue(intent.id, cashierToken, { managerPin, reason: 'Paid twice' }).expect(200)
+      expect(stripe.refundCalls).toEqual([])
+      expect((await prisma.paymentIntent.findUniqueOrThrow({ where: { id: intent.id } })).failureReason).toBe('late_capture_refunded')
+    })
+
+    it('502 refund_failed when Stripe refuses, and the payment stays refund-due', async () => {
+      const { intent, cashierToken, managerPin } = await setUp()
+      stripe.refunds.create = () => Promise.reject(new Stripe.errors.StripeInvalidRequestError({ message: 'Charge disputed', type: 'invalid_request_error' }))
+      const res = await refundDue(intent.id, cashierToken, { managerPin, reason: 'Paid twice' })
+      expect(res.status).toBe(502)
+      expect(res.body).toMatchObject({ error: { code: 'refund_failed', message: 'Charge disputed' } })
+      expect((await prisma.paymentIntent.findUniqueOrThrow({ where: { id: intent.id } })).failureReason).toBe('late_capture_refund_due')
+    })
+
+    it('404 for another tenant\'s or another outlet\'s payment, 409 not_refund_due for one not owed back', async () => {
+      const { tenantId, intent, cashierToken, managerPin } = await setUp()
+
+      const otherTenant = await createTenant(prisma, 'Other tenant')
+      const otherTenantOutlet = await createOutlet(prisma, otherTenant)
+      const outsider = await createStaff(prisma, otherTenant, otherTenantOutlet, 'Outsider', { isManager: true })
+      expect((await refundDue(intent.id, outsider.token, { managerPin, reason: 'x' })).status).toBe(404)
+
+      const otherOutlet = await createOutlet(prisma, tenantId, 'Other outlet')
+      const elsewhere = await createStaff(prisma, tenantId, otherOutlet, 'Elsewhere', { isManager: true })
+      const wrongOutlet = await refundDue(intent.id, elsewhere.token, { managerPin, reason: 'x' })
+      expect(wrongOutlet.status).toBe(404)
+      expect((wrongOutlet.body as ErrorBody).error.code).toBe('not_found')
+
+      const paid = await lateCapture(tenantId, (await prisma.bill.findUniqueOrThrow({ where: { id: intent.billId } })).outletId, intent.billId, { failureReason: null })
+      const notDue = await refundDue(paid.id, cashierToken, { managerPin, reason: 'x' })
+      expect(notDue.status).toBe(409)
+      expect((notDue.body as ErrorBody).error.code).toBe('not_refund_due')
+      expect(stripe.refundCalls).toEqual([])
+    })
+
+    it.each([
+      ['manager', '1234', 200, undefined],
+      ['missing (cashier)', undefined, 403, 'forbidden'],
+      ['wrong', '9999', 401, 'invalid_credentials'],
+      ['cashier\'s own', '5678', 401, 'invalid_credentials'],
+    ])('needs manager approval exactly like a bill refund: %s PIN', async (_kind, pin, status, code) => {
+      const { tenantId, outletId, intent } = await setUp()
+      const cashier = await createStaff(prisma, tenantId, outletId, 'Cashier', { pin: '5678' })
+      const res = await refundDue(intent.id, cashier.token, { managerPin: pin, reason: 'Paid twice' })
+      expect(res.status).toBe(status)
+      if (code) {
+        expect((res.body as ErrorBody).error.code).toBe(code)
+        expect(stripe.refundCalls).toEqual([])
+        expect((await prisma.paymentIntent.findUniqueOrThrow({ where: { id: intent.id } })).failureReason).toBe('late_capture_refund_due')
+      } else {
+        const manager = await prisma.staffUser.findFirstOrThrow({ where: { tenantId, name: 'Meera Manager' } })
+        expect(await prisma.auditEvent.findFirst({ where: { tenantId, action: 'payment.late_capture_refunded' } })).toMatchObject({ actorId: cashier.id, approverId: manager.id })
+      }
+    })
+
+    it('a manager with no PIN gets 400, and a refund with no reason is refused', async () => {
+      const { intent, cashierToken, managerPin } = await setUp()
+      expect(((await refundDue(intent.id, cashierToken, { reason: 'x' })).body as ErrorBody).error.code).toBe('validation_failed')
+      expect((await refundDue(intent.id, cashierToken, { managerPin })).status).toBe(400)
+      expect(stripe.refundCalls).toEqual([])
+    })
+  })
+
+  // #330: a custom (goodwill) amount instead of items - a credit note with no lines.
+  describe('custom-amount refunds (#330)', () => {
+    const refund = (billId: string, token: string, body: Record<string, unknown>) => authed(request(httpServer).post(`/pos/v1/bills/${billId}/refund`), token).send({ reason: 'Goodwill', ...body })
+    async function inBill() {
+      const tenantId = await createTenant(prisma)
+      const outletId = await createOutlet(prisma, tenantId)
+      // 2 x 100.00 + 5% GST on top: subtotal 20000, tax 1000, total 21000.
+      return { tenantId, outletId, ...(await setUpFinalizedBill(tenantId, outletId, 10000)) }
+    }
+
+    it('tax-exclusive (IN): the tax share of the amount comes off on top of a net subtotal; no lines, no kitchen change', async () => {
+      const { billId, orderLineId, cashierToken, managerPin, bill } = await inBill()
+      expect(bill).toMatchObject({ subtotalMinor: 20000, taxMinor: 1000, totalMinor: 21000 })
+
+      const res = await refund(billId, cashierToken, { managerPin, amountMinor: 2100 })
+      expect(res.status).toBe(201)
+      expect(res.body).toMatchObject({ subtotalMinor: 2000, taxMinor: 100, totalMinor: 2100, lines: [], method: 'cash', reason: 'Goodwill' })
+      expect(await prisma.creditNoteLine.count()).toBe(0)
+      expect(await prisma.ticketLine.count({ where: { voided: true } })).toBe(0)
+      expect(await prisma.auditEvent.count({ where: { action: 'refund' } })).toBe(1)
+
+      // Every unit is still refundable by item afterwards (capped by money, below).
+      const byItem = await refund(billId, cashierToken, { managerPin, lines: [{ orderLineId, quantity: 2 }] })
+      expect(byItem.status).toBe(201)
+      expect(byItem.body).toMatchObject({ subtotalMinor: 18000, taxMinor: 900, totalMinor: 18900 })
+    })
+
+    it('custom refunds\' taxes are cumulative: never past the bill tax, and exactly it once the whole bill is back', async () => {
+      const { billId, cashierToken, managerPin } = await inBill()
+      const notes: CreditNoteBody[] = []
+      for (const amountMinor of [1000, 1000, 19000]) notes.push((await refund(billId, cashierToken, { managerPin, amountMinor }).expect(201)).body as CreditNoteBody)
+      // 1000 * 1000/21000 = 47.6 -> 47; 2000 -> 95, so 48; 21000 -> 1000, so 905.
+      expect(notes.map((n) => [n.subtotalMinor, n.taxMinor, n.totalMinor])).toEqual([
+        [953, 47, 1000],
+        [952, 48, 1000],
+        [18095, 905, 19000],
+      ])
+      expect(notes.reduce((sum, n) => sum + n.taxMinor, 0)).toBe(1000)
+    })
+
+    it('tax-inclusive (AU): the subtotal is the amount and includes its GST, cumulative like item refunds', async () => {
+      const tenantId = await createTenant(prisma, 'Sydney Harbour Bistro', 'AU')
+      const outletId = await createOutlet(prisma, tenantId)
+      const { billId, cashierToken, managerPin, bill } = await setUpFinalizedBill(tenantId, outletId, 495, { quantity: 1, secondItemPriceMinor: 500 })
+      expect(bill).toMatchObject({ subtotalMinor: 995, taxMinor: 90, totalMinor: 995 })
+
+      const first = (await refund(billId, cashierToken, { managerPin, amountMinor: 495 }).expect(201)).body as CreditNoteBody
+      expect(first).toMatchObject({ subtotalMinor: 495, taxMinor: 45, totalMinor: 495, lines: [] })
+      const rest = (await refund(billId, cashierToken, { managerPin, amountMinor: 500 }).expect(201)).body as CreditNoteBody
+      expect(rest).toMatchObject({ subtotalMinor: 500, taxMinor: 45, totalMinor: 500 })
+    })
+
+    it('refuses more than is left on the bill (over_refund), counting every earlier note', async () => {
+      const { billId, orderLineId, cashierToken, managerPin } = await inBill()
+      const over = await refund(billId, cashierToken, { managerPin, amountMinor: 21001 })
+      expect(over.status).toBe(400)
+      expect((over.body as ErrorBody).error.code).toBe('over_refund')
+
+      await refund(billId, cashierToken, { managerPin, lines: [{ orderLineId, quantity: 1 }] }).expect(201) // 10500 back
+      expect(((await refund(billId, cashierToken, { managerPin, amountMinor: 10501 })).body as ErrorBody).error.code).toBe('over_refund')
+      await refund(billId, cashierToken, { managerPin, amountMinor: 10500 }).expect(201)
+      expect(((await refund(billId, cashierToken, { managerPin, amountMinor: 1 })).body as ErrorBody).error.code).toBe('over_refund')
+      expect(await prisma.creditNote.count({ where: { originalBillId: billId } })).toBe(2)
+    })
+
+    it.each([
+      ['amountMinor with lines', (orderLineId: string) => ({ amountMinor: 100, lines: [{ orderLineId, quantity: 1 }] })],
+      ['zero', () => ({ amountMinor: 0 })],
+      ['a fraction', () => ({ amountMinor: 10.5 })],
+      ['a string', () => ({ amountMinor: '100' })],
+    ])('400 validation_failed for %s', async (_label, body) => {
+      const { billId, orderLineId, cashierToken, managerPin } = await inBill()
+      const res = await refund(billId, cashierToken, { managerPin, ...body(orderLineId) })
+      expect(res.status).toBe(400)
+      expect((res.body as ErrorBody).error.code).toBe('validation_failed')
+      expect(await prisma.creditNote.count({ where: { originalBillId: billId } })).toBe(0)
+    })
+
+    it('an item refund after a custom one is capped by the money left, and the bill tax is never exceeded', async () => {
+      const { billId, orderLineId, cashierToken, managerPin } = await inBill()
+      const goodwill = (await refund(billId, cashierToken, { managerPin, amountMinor: 15000 }).expect(201)).body as CreditNoteBody
+      expect(goodwill).toMatchObject({ subtotalMinor: 14286, taxMinor: 714, totalMinor: 15000 })
+
+      // One unit is worth 10500, only 6000 is left.
+      const capped = (await refund(billId, cashierToken, { managerPin, lines: [{ orderLineId, quantity: 1 }] }).expect(201)).body as CreditNoteBody
+      expect(capped).toMatchObject({ subtotalMinor: 5714, taxMinor: 286, totalMinor: 6000 })
+      expect(capped.lines).toMatchObject([{ orderLineId, quantity: 1, amountMinor: 5714 }])
+
+      const none = await refund(billId, cashierToken, { managerPin, lines: [{ orderLineId, quantity: 1 }] })
+      expect(none.status).toBe(400)
+      expect((none.body as ErrorBody).error.code).toBe('nothing_to_refund')
+    })
+
+    it('a card refund goes back through Stripe for the custom amount, keyed by the credit note', async () => {
+      const { tenantId, outletId, billId, cashierToken, managerPin, bill } = await inBill()
+      await prisma.tenantPaymentAccount.create({ data: { tenantId, stripeAccountId: `acct_${tenantId.slice(-8)}` } })
+      // Make the bill's tender a Stripe card payment.
+      const intent = await prisma.paymentIntent.create({
+        data: { tenantId, outletId, billId, rail: 'card_online', provider: 'stripe', providerRef: 'pi_paid', amountMinor: 21000n, currency: 'INR', status: 'succeeded', clientKey: uuidv7(), clientPayload: {}, expiresAt: new Date(), succeededAt: new Date() },
+      })
+      await prisma.tender.update({ where: { id: bill.tenders[0].id }, data: { method: 'card_online', paymentIntentId: intent.id } })
+      stripe.payments.set('pi_paid', { amount_received: 21000, amount_refunded: 0, application_fee_amount: null })
+
+      const res = await refund(billId, cashierToken, { managerPin, amountMinor: 2100, method: 'card_online' })
+      expect(res.status).toBe(201)
+      const note = res.body as CreditNoteBody
+      expect(note).toMatchObject({ totalMinor: 2100, method: 'card_online', lines: [] })
+      expect(stripe.refundCalls).toEqual([[{ payment_intent: 'pi_paid', amount: 2100, metadata: { creditNoteId: note.id } }, { stripeAccount: `acct_${tenantId.slice(-8)}`, idempotencyKey: note.id }]])
     })
   })
 })

@@ -160,11 +160,33 @@ export class RefundBillDto {
   @IsOptional() @IsArray() @ArrayMinSize(1) @ValidateNested({ each: true }) @Type(() => RefundLineDto)
   lines?: RefundLineDto[]
 
+  // #330: a custom (goodwill) amount instead of items - the money going back,
+  // tax included. Not together with `lines` (refused in the service).
+  @IsOptional() @IsInt() @Min(1)
+  amountMinor?: number
+
   // restiq-backend#221: how the money went back to the guest. Omitted: the
   // bill's main tender (its largest; earliest on a tie) - what a refund to
   // "the original payment" means.
   @IsOptional() @IsIn(REFUND_METHODS)
   method?: TenderMethod
+}
+
+// #329: refund a late-captured card payment (RefundDueEntry) from the till - same PIN + reason as a bill refund.
+export class RefundDueDto {
+  @ValidateIf((dto: RefundDueDto) => dto.managerPin !== undefined) @IsString() @MinLength(1)
+  managerPin?: string
+
+  @IsString() @MinLength(1)
+  reason!: string
+}
+
+export interface RefundDueView {
+  /** The payment intent id. */
+  id: string
+  billId: string
+  amountMinor: number
+  refunded: true
 }
 
 export interface CreditNoteLineView {
