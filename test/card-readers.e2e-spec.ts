@@ -14,6 +14,7 @@ import { afterAll, beforeAll, beforeEach, describe, expect, it } from 'vitest'
 import { AppModule } from '../src/app.module'
 import { createPrismaClient, PrismaClient } from '../src/db/client'
 import { signAdminToken, signOpsToken, signPosToken, StripeService, uuidv7 } from '../src/platform'
+import { PaymentIntentsService } from '../src/pos/payments/intents.service'
 
 const ACCOUNT = 'acct_e2e_readers'
 const CONNECT_SECRET = 'whsec_connect_readers'
@@ -31,6 +32,7 @@ interface ReaderBody {
   deviceType: string
   status: string
   simulated: boolean
+  busy: boolean
 }
 interface IntentBody {
   id: string
@@ -342,6 +344,22 @@ describe('#286 card readers and reader orders (e2e)', () => {
     return { ...t, token, billId: (bill.body as { id: string }).id, totalMinor, reader }
   }
 
+  /** A second open bill on the same tenant and outlet as `b` (another table, same cashier). */
+  async function secondBill(b: { tenantId: string; outletId: string; token: string }) {
+    const floor = await prisma.floor.findFirstOrThrow({ where: { tenantId: b.tenantId } })
+    const item = await prisma.menuItem.findFirstOrThrow({ where: { tenantId: b.tenantId } })
+    const table = await prisma.diningTable.create({ data: { tenantId: b.tenantId, floorId: floor.id, label: `T${uuidv7().slice(-6)}`, x: 20, y: 0, width: 10, height: 10, shape: 'square', seatCapacity: 4 } })
+    const opened = await authed(request(httpServer).post(`/pos/v1/outlets/${b.outletId}/tables/${table.id}/order`), b.token).send()
+    const orderId = (opened.body as { id: string }).id
+    await authed(request(httpServer).post(`/pos/v1/orders/${orderId}/lines`), b.token).send({ itemId: item.id, quantity: 1 })
+    await authed(request(httpServer).patch(`/pos/v1/orders/${orderId}/status`), b.token).send({ status: 'sent' })
+    const bill = await authed(request(httpServer).post(`/pos/v1/orders/${orderId}/bill`), b.token).send()
+    expect(bill.status, JSON.stringify(bill.body)).toBe(201)
+    return bill.body as { id: string; totalMinor: number }
+  }
+
+  const overdue = (intentId: string) => prisma.paymentIntent.update({ where: { id: intentId }, data: { expiresAt: new Date(Date.now() - 1_000) } })
+
   function sendToReader(billId: string, token: string, amountMinor: number, readerId?: string) {
     return authed(request(httpServer).post(`/pos/v1/bills/${billId}/intents`), token).send({ rail: 'card_terminal', amountMinor, clientKey: uuidv7(), ...(readerId ? { readerId } : {}) })
   }
@@ -526,6 +544,136 @@ describe('#286 card readers and reader orders (e2e)', () => {
         expect(res.body).toMatchObject({ provider: 'simulated', readerId: null, client: { simulated: true } })
       }
       expect(stripe.method('paymentIntents.create')).toHaveLength(0)
+    })
+  })
+
+  describe('#327 a reader intent past its expiry is stopped at Stripe before it is expired', () => {
+    it('nobody polling: the read paths leave it waiting, the sweep clears the reader, cancels the PaymentIntent, then expires it', async () => {
+      const b = await openBill()
+      const intent = (await sendToReader(b.billId, b.token, b.totalMinor, b.reader!.id)).body as IntentBody
+      await overdue(intent.id)
+      // The terminal queue's outlet sweep no longer expires it behind Stripe's back.
+      await authed(request(httpServer).get(`/pos/v1/outlets/${b.outletId}/payment-intents`), b.token)
+      expect((await prisma.paymentIntent.findUniqueOrThrow({ where: { id: intent.id } })).status).toBe('pending')
+
+      await app.get(PaymentIntentsService).sweepOverdueReaderIntents()
+      expect(stripe.intents.get(intent.providerRef!)?.status).toBe('canceled')
+      expect(stripe.method('readers.cancelAction')).toHaveLength(1)
+      expect([...stripe.readers.values()][0].action).toBeNull()
+      expect(await prisma.paymentIntent.findUniqueOrThrow({ where: { id: intent.id } })).toMatchObject({ status: 'expired', failureReason: 'timed_out' })
+      // A second run (or another instance) changes nothing.
+      await app.get(PaymentIntentsService).sweepOverdueReaderIntents()
+      expect(stripe.method('paymentIntents.cancel')).toHaveLength(1)
+    })
+
+    it('the sweep applies a capture Stripe already took as the tender instead of expiring it', async () => {
+      const b = await openBill()
+      const intent = (await sendToReader(b.billId, b.token, b.totalMinor, b.reader!.id)).body as IntentBody
+      await overdue(intent.id)
+      stripe.intents.get(intent.providerRef!)!.status = 'succeeded'
+      await app.get(PaymentIntentsService).sweepOverdueReaderIntents()
+      expect(await prisma.paymentIntent.findUniqueOrThrow({ where: { id: intent.id } })).toMatchObject({ status: 'succeeded', failureReason: null })
+      expect(await prisma.tender.count({ where: { billId: b.billId, method: 'card_terminal', paymentIntentId: intent.id } })).toBe(1)
+    })
+
+    it('re-opening the bill (intents/active) after expiry stops it at Stripe; a new payment can then go to the reader', async () => {
+      const b = await openBill()
+      const intent = (await sendToReader(b.billId, b.token, b.totalMinor, b.reader!.id)).body as IntentBody
+      await overdue(intent.id)
+      const active = await authed(request(httpServer).get(`/pos/v1/bills/${b.billId}/intents/active`), b.token)
+      expect(active.body).toMatchObject({ intent: { id: intent.id, status: 'expired', failureReason: 'timed_out' } })
+      expect(stripe.intents.get(intent.providerRef!)?.status).toBe('canceled')
+      expect(stripe.method('readers.cancelAction')).toHaveLength(1)
+      const again = await sendToReader(b.billId, b.token, b.totalMinor, b.reader!.id)
+      expect(again.status, JSON.stringify(again.body)).toBe(201)
+    })
+
+    it('finalising another way: a still-waiting reader intent refuses (payment_pending, as before); an overdue one is stopped at Stripe first', async () => {
+      const b = await openBill()
+      const intent = (await sendToReader(b.billId, b.token, b.totalMinor, b.reader!.id)).body as IntentBody
+      const cash = { tenders: [{ method: 'cash', amountMinor: b.totalMinor }] }
+      const waiting = await authed(request(httpServer).post(`/pos/v1/bills/${b.billId}/finalize`), b.token).send(cash)
+      expect(waiting.status).toBe(409)
+      expect((waiting.body as ErrorBody).error.code).toBe('payment_pending')
+      expect(stripe.intents.get(intent.providerRef!)?.status).toBe('requires_payment_method')
+
+      await overdue(intent.id)
+      const settled = await authed(request(httpServer).post(`/pos/v1/bills/${b.billId}/finalize`), b.token).send(cash)
+      expect(settled.status, JSON.stringify(settled.body)).toBe(200)
+      expect(stripe.intents.get(intent.providerRef!)?.status).toBe('canceled')
+      expect([...stripe.readers.values()][0].action).toBeNull()
+      expect((await prisma.paymentIntent.findUniqueOrThrow({ where: { id: intent.id } })).status).toBe('expired')
+    })
+
+    it('finalising another way after the overdue reader already took the card: the capture is a tender first, so cash is refused', async () => {
+      const b = await openBill()
+      const intent = (await sendToReader(b.billId, b.token, b.totalMinor, b.reader!.id)).body as IntentBody
+      await overdue(intent.id)
+      stripe.intents.get(intent.providerRef!)!.status = 'succeeded'
+      const cash = await authed(request(httpServer).post(`/pos/v1/bills/${b.billId}/finalize`), b.token).send({ tenders: [{ method: 'cash', amountMinor: b.totalMinor }] })
+      expect(cash.status).toBe(400)
+      expect((cash.body as ErrorBody).error.code).toBe('tender_mismatch')
+      expect(await prisma.tender.count({ where: { billId: b.billId } })).toBe(1)
+      expect((await authed(request(httpServer).post(`/pos/v1/bills/${b.billId}/finalize`), b.token).send({ tenders: [] })).status).toBe(200)
+    })
+
+    it('the reader is not cleared when it has since been handed a different payment', async () => {
+      const b = await openBill()
+      const intent = (await sendToReader(b.billId, b.token, b.totalMinor, b.reader!.id)).body as IntentBody
+      const reader = [...stripe.readers.values()][0]
+      reader.action = { type: 'process_payment_intent', status: 'in_progress', failure_message: null, process_payment_intent: { payment_intent: 'pi_someone_else' } }
+      const cancelled = await authed(request(httpServer).post(`/pos/v1/payment-intents/${intent.id}/cancel`), b.token).send()
+      expect(cancelled.body).toMatchObject({ status: 'cancelled' })
+      expect(stripe.intents.get(intent.providerRef!)?.status).toBe('canceled')
+      expect(stripe.method('readers.cancelAction')).toHaveLength(0)
+      expect(reader.action.process_payment_intent?.payment_intent).toBe('pi_someone_else')
+    })
+  })
+
+  describe('#328 one payment per reader', () => {
+    it('a second bill to a busy reader is refused (reader_busy); the list shows busy; once cancelled the reader takes it', async () => {
+      const b = await openBill()
+      const other = await secondBill(b)
+      const list = async () => ((await authed(request(httpServer).get(`/pos/v1/outlets/${b.outletId}/card-readers`), b.token)).body as { readers: ReaderBody[] }).readers
+      expect(await list()).toEqual([expect.objectContaining({ id: b.reader!.id, busy: false })])
+
+      const first = (await sendToReader(b.billId, b.token, b.totalMinor, b.reader!.id)).body as IntentBody
+      expect(await list()).toEqual([expect.objectContaining({ busy: true })])
+      const busy = await sendToReader(other.id, b.token, other.totalMinor, b.reader!.id)
+      expect(busy.status).toBe(409)
+      expect((busy.body as ErrorBody).error).toEqual({ code: 'reader_busy', message: 'Front counter is taking another payment - wait for it to finish or cancel it on that till' })
+      expect(stripe.method('readers.processPaymentIntent')).toHaveLength(1)
+
+      await authed(request(httpServer).post(`/pos/v1/payment-intents/${first.id}/cancel`), b.token).send()
+      expect(await list()).toEqual([expect.objectContaining({ busy: false })])
+      const next = await sendToReader(other.id, b.token, other.totalMinor, b.reader!.id)
+      expect(next.status, JSON.stringify(next.body)).toBe(201)
+      expect(next.body).toMatchObject({ status: 'pending' })
+    })
+
+    it('two tills sending different bills to one reader at once: exactly one is accepted', async () => {
+      const b = await openBill()
+      const others = [await secondBill(b), await secondBill(b), await secondBill(b), await secondBill(b), await secondBill(b)]
+      const results = await Promise.all([sendToReader(b.billId, b.token, b.totalMinor, b.reader!.id), ...others.map((o) => sendToReader(o.id, b.token, o.totalMinor, b.reader!.id))])
+      expect(results.map((r) => r.status).sort()).toEqual([201, 409, 409, 409, 409, 409])
+      expect(stripe.method('readers.processPaymentIntent')).toHaveLength(1)
+    })
+
+    it('a reader freed by a paid bill takes the next one; an overdue holder is stopped at Stripe rather than blocking', async () => {
+      const b = await openBill()
+      const other = await secondBill(b)
+      const first = (await sendToReader(b.billId, b.token, b.totalMinor, b.reader!.id)).body as IntentBody
+      stripe.intents.get(first.providerRef!)!.status = 'succeeded'
+      await authed(request(httpServer).get(`/pos/v1/payment-intents/${first.id}`), b.token)
+      const second = (await sendToReader(other.id, b.token, other.totalMinor, b.reader!.id)).body as IntentBody
+      expect(second.status).toBe('pending')
+
+      const third = await secondBill(b)
+      await overdue(second.id)
+      const res = await sendToReader(third.id, b.token, third.totalMinor, b.reader!.id)
+      expect(res.status, JSON.stringify(res.body)).toBe(201)
+      expect(stripe.intents.get(second.providerRef!)?.status).toBe('canceled')
+      expect((await prisma.paymentIntent.findUniqueOrThrow({ where: { id: second.id } })).status).toBe('expired')
     })
   })
 

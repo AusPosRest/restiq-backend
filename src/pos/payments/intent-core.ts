@@ -19,6 +19,16 @@ export const ACTIVE_INTENT_STATUSES = ['created', 'pending'] as const
 export const INTENT_INCLUDE = { tender: { select: { id: true } } } satisfies Prisma.PaymentIntentInclude
 export type IntentRow = Prisma.PaymentIntentGetPayload<{ include: typeof INTENT_INCLUDE }>
 
+/**
+ * #327: a Stripe reader intent that reached the reader - it can still take a card after our clock runs out,
+ * so it is never expired lazily, only once stopped at Stripe (PaymentIntentsService.syncReaderIntent).
+ */
+export const LIVE_READER_INTENT = { provider: 'stripe', rail: 'card_terminal', providerRef: { not: null } } satisfies Prisma.PaymentIntentWhereInput
+
+export function isLiveReaderIntent(intent: Pick<IntentRow, 'provider' | 'rail' | 'providerRef'>): boolean {
+  return intent.provider === 'stripe' && intent.rail === 'card_terminal' && intent.providerRef !== null
+}
+
 export function isIntentActive(intent: Pick<IntentRow, 'status'>): boolean {
   return (ACTIVE_INTENT_STATUSES as readonly string[]).includes(intent.status)
 }
@@ -117,10 +127,10 @@ export async function failIntent(tx: Tx, intentId: string, reason: string): Prom
  * Lazy expiry on read (ADR-010): the reconcile sweep (B9) is not built yet,
  * so every read path flips an active intent past its expiresAt to expired
  * before returning it. A capture arriving later still lands (see
- * confirmIntent).
+ * confirmIntent). #327: never a live reader intent - see LIVE_READER_INTENT.
  */
 export async function expireIfDue(tx: Tx, intent: IntentRow, now = new Date()): Promise<IntentRow> {
-  if (!isIntentActive(intent) || intent.expiresAt > now) return intent
+  if (!isIntentActive(intent) || intent.expiresAt > now || isLiveReaderIntent(intent)) return intent
   await tx.paymentIntent.updateMany({
     where: { id: intent.id, status: { in: [...ACTIVE_INTENT_STATUSES] } },
     data: { status: 'expired', failureReason: 'timed_out' },

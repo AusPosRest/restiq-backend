@@ -106,8 +106,11 @@ export class CardReadersService {
     return { readers: await this.views(accountId, rows) }
   }
 
-  /** Rows -> views, with live status from one Stripe list call. Stripe being unreachable reads as 'unknown', never an error. */
-  async views(accountId: string | null, rows: ReaderRow[]): Promise<CardReaderView[]> {
+  /**
+   * Rows -> views, with live status from one Stripe list call. Stripe being unreachable reads as 'unknown', never an error.
+   * #328: `busyIds` - readers a POS payment is waiting on (the POS list passes them; elsewhere none are busy).
+   */
+  async views(accountId: string | null, rows: ReaderRow[], busyIds: ReadonlySet<string> = new Set()): Promise<CardReaderView[]> {
     if (rows.length === 0) return []
     let live = new Map<string, Stripe.Terminal.Reader>()
     if (accountId) {
@@ -130,6 +133,7 @@ export class CardReadersService {
         serialNumber: row.serialNumber,
         status: readerStatus(live.get(row.stripeReaderId)?.status),
         simulated: row.deviceType.startsWith('simulated'),
+        busy: busyIds.has(row.id),
       }
     })
   }

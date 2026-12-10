@@ -45,6 +45,7 @@ import { buildInvoiceView, commitFinalize, createOrGetBillRecord, createTenderRe
 import { computeTax } from './tax'
 import { BillView, CreditNoteLineView, CreditNoteView, FinalizeBillDto, InvoiceView, PaymentHistoryEntry, PaymentHistoryView, PaymentMethodTotal, PrintJobView, RefundBillDto, RefundDueEntry } from './bills.dtos'
 import { LATE_CAPTURE_REFUND_DUE } from '../payments'
+import { PaymentIntentsService } from '../payments/intents.service'
 import type { Prisma } from '../../generated/prisma/client'
 
 // SPEC.md's Assumptions section defers the actual discount-above-threshold
@@ -104,6 +105,7 @@ export class BillsService {
     private readonly registry: RegionRegistryService,
     private readonly managerAuth: ManagerAuthService,
     private readonly stripe: StripeService,
+    private readonly intents: PaymentIntentsService,
   ) {}
 
   private plane() {
@@ -325,6 +327,10 @@ export class BillsService {
             .authorize('discount_above_threshold', staff.tenantId, staff.outletId, dto.managerPin, dto.discountReason as string, staff.id)
             .catch((error: unknown) => (error instanceof Error ? error : new Error(String(error))))
         : null
+
+    // #327: a card reader still holding this bill is synced with Stripe first - a capture is a tender before what is
+    // due is checked, an overdue one is stopped at Stripe. One still genuinely waiting keeps commitFinalize's payment_pending.
+    await this.intents.syncReaderIntents(staff.tenantId, { billId })
 
     const plane = this.plane()
     return plane.$transaction(async (tx) => {

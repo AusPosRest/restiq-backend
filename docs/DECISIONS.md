@@ -1,5 +1,15 @@
 # Architecture decisions
 
+## 2026-12-10 - A Stripe reader payment ends only when Stripe has stopped it (amends ADR-010) - #327
+
+**Decision:** lazy expiry on read (ADR-010) no longer applies to a payment that reached a Stripe reader. It stays active past `expiresAt` until `syncReaderIntent` has cancelled the PaymentIntent and cleared the reader; a 30 s server sweep does this when no till is looking.
+
+**Why:**
+- Our clock running out does not stop the reader: on Stripe's sandbox the reader was still asking for a card 30 s after expiry, and a tap after the bill was paid another way charged the customer twice.
+- Stopping at Stripe first makes "expired" mean "can no longer take money"; a capture found while stopping becomes a tender instead.
+- Known ceiling: while Stripe is unreachable the intent stays active, so that bill cannot take a new card payment or finalise, and its reader reads busy. Chosen over the risk of a double charge.
+- The sweep is an in-process `setInterval` on every instance (Stripe's cancel is idempotent, row writes are CAS); move it to a job runner if one is ever added.
+
 ## 2026-11-21 - Operators may hold an admin-realm token in service mode (amends AD-10) - #314
 
 **Decision:** an operator can open one restaurant's owner console through an audited, address-bound handoff: ops mints a 60 s code (admin secret, audience `admin-handoff`), the web server redeems it at `<slug>.<base domain>` for a 1 h admin token marked `svc` with the operator as subject.

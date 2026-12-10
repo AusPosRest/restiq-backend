@@ -409,9 +409,11 @@ export async function commitFinalize(tx: Tx, params: CommitFinalizeParams): Prom
   // Issue #130 (ADR-001): a bill cannot finalise while a payment is still
   // waiting on a provider - the tender that intent would write is neither
   // counted nor countable yet. An intent past its expiresAt no longer
-  // blocks (the read path will flip it to expired on its next look).
+  // blocks (the read path will flip it to expired on its next look) - #327:
+  // except one on a Stripe reader (intent-core's LIVE_READER_INTENT), which
+  // can still take a card until it is stopped at Stripe.
   const pendingIntents = await tx.paymentIntent.count({
-    where: { billId: bill.id, status: { in: ['created', 'pending'] }, expiresAt: { gt: new Date() } },
+    where: { billId: bill.id, status: { in: ['created', 'pending'] }, OR: [{ expiresAt: { gt: new Date() } }, { provider: 'stripe', rail: 'card_terminal', providerRef: { not: null } }] },
   })
   if (pendingIntents > 0) {
     throw new ConflictException({
