@@ -1,6 +1,7 @@
 import { describe, expect, it, vi } from 'vitest'
 import Stripe from 'stripe'
 import type { ManagerAuthService, RegionRegistryService, StripeService } from '../../platform'
+import type { PaymentIntentsService } from '../payments/intents.service'
 import { BillsService } from './bills.service'
 
 // #284: a card_online credit note on a bill paid by card on the phone refunds through Stripe.
@@ -18,7 +19,7 @@ function setup(payments: Record<string, { amount_received: number; refunded: num
     },
     refunds: { create: refundsCreate },
   }
-  const service = new BillsService({} as RegionRegistryService, {} as ManagerAuthService, { client: () => api } as unknown as StripeService)
+  const service = new BillsService({} as RegionRegistryService, {} as ManagerAuthService, { client: () => api } as unknown as StripeService, {} as PaymentIntentsService)
   const refundToCard = (service as unknown as { refundToCard: RefundToCard }).refundToCard.bind(service)
   return { tx, refundsCreate, refund: (amount: bigint) => refundToCard(tx, 'tenant-1', 'bill-1', 'note-1', amount) }
 }

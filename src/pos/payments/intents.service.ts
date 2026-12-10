@@ -10,7 +10,7 @@
 // this file writes `provider: 'simulated'` / `clientPayload: { simulated:
 // true }` and where simulate() is the confirmation trigger - a webhook
 // handler (B6) calls the same confirmIntent.
-import { BadRequestException, ConflictException, ForbiddenException, Injectable, NotFoundException } from '@nestjs/common'
+import { BadRequestException, ConflictException, ForbiddenException, Injectable, Logger, NotFoundException, OnModuleDestroy, OnModuleInit } from '@nestjs/common'
 import Stripe from 'stripe'
 import type { Prisma } from '../../generated/prisma/client'
 import { applicationFeeMinor, GuestCardPaymentsService } from '../../guest'
@@ -19,10 +19,12 @@ import { paymentsSimulatorFor, PosPrincipal, RegionRegistryService, StripeServic
 import { isUniqueViolation, loadBill, lockBill, refreshOpenBillTotals, toBillView } from '../bills'
 import { setTenantContext } from '../tenant-context'
 import { linkedPeripheral, queueFor } from '../device-routing'
-import { ACTIVE_INTENT_STATUSES, confirmIntent, expireIfDue, failIntent, INTENT_INCLUDE, IntentRow, isIntentActive, toPaymentIntentView } from './intent-core'
+import { ACTIVE_INTENT_STATUSES, confirmIntent, expireIfDue, failIntent, INTENT_INCLUDE, IntentRow, isIntentActive, LIVE_READER_INTENT, toPaymentIntentView } from './intent-core'
 import { CreatePaymentIntentDto, PaymentIntentView, SimulateIntentDto } from './intents.dtos'
 
 type Tx = Prisma.TransactionClient
+// A payment_intents row without its tender - what the cross-tenant sweep can read.
+type IntentBase = Omit<IntentRow, 'tender'>
 
 // How long a terminal request stays open before the read path expires it -
 // the design's 5 minutes for a UPI QR, reused for the card terminal.
@@ -52,6 +54,13 @@ export async function stripeTerminalFor(tx: Tx, tenantId: string, outletId: stri
 
 const isStripeReaderIntent = (intent: Pick<IntentRow, 'provider' | 'rail'>): boolean => intent.provider === 'stripe' && intent.rail === 'card_terminal'
 
+// #328: an intent holding its reader - any active one, except a reservation that never reached Stripe and ran out.
+const holdsReader = (): Prisma.PaymentIntentWhereInput => ({ provider: 'stripe', rail: 'card_terminal', status: { in: [...ACTIVE_INTENT_STATUSES] }, OR: [{ providerRef: { not: null } }, { expiresAt: { gt: new Date() } }] })
+const onReader = (readerId: string): Prisma.PaymentIntentWhereInput => ({ clientPayload: { path: ['readerId'], equals: readerId } })
+
+// #327: how often abandoned reader intents are looked for (they are stopped at Stripe once past expiresAt).
+const READER_SWEEP_EVERY_MS = 30_000
+
 // Stripe's test cards for the simulated reader (test key only).
 const TEST_CARD = { success: '4242424242424242', failure: '4000000000000002' } as const
 
@@ -62,7 +71,11 @@ interface ReaderStart {
 }
 
 @Injectable()
-export class PaymentIntentsService {
+export class PaymentIntentsService implements OnModuleInit, OnModuleDestroy {
+  private readonly logger = new Logger(PaymentIntentsService.name)
+  private timer?: ReturnType<typeof setInterval>
+  private sweeping = false
+
   constructor(
     private readonly registry: RegionRegistryService,
     private readonly stripe: StripeService,
@@ -74,6 +87,56 @@ export class PaymentIntentsService {
     return this.registry.planeFor(this.registry.homeRegion())
   }
 
+  // #327: same timer shape as SyncService's prune - a reader left asking for a card with no till watching is stopped.
+  onModuleInit(): void {
+    if (process.env.NODE_ENV === 'test' || !process.env.STRIPE_SECRET_KEY) return
+    this.timer = setInterval(() => {
+      void this.sweepOverdueReaderIntents().catch((error: unknown) => this.logger.error('Reader intent sweep failed', error instanceof Error ? error.message : error))
+    }, READER_SWEEP_EVERY_MS)
+    this.timer.unref()
+  }
+
+  onModuleDestroy(): void {
+    if (this.timer) clearInterval(this.timer)
+  }
+
+  /**
+   * #327: every tenant's overdue reader intents, each synced under its own tenant (stopped at Stripe, then
+   * expired - or settled if the card went through). Safe on several instances at once: Stripe's cancel is
+   * idempotent and every row write is a CAS on an active status.
+   */
+  async sweepOverdueReaderIntents(): Promise<void> {
+    if (this.sweeping) return
+    this.sweeping = true
+    try {
+      const rows = await this.plane().$transaction(async (tx) => {
+        await tx.$executeRaw`SELECT set_config('app.operator_context', 'operator', true)`
+        return tx.paymentIntent.findMany({ where: { ...LIVE_READER_INTENT, status: { in: [...ACTIVE_INTENT_STATUSES] }, expiresAt: { lte: new Date() } } })
+      })
+      for (const row of rows) await this.syncQuietly(row)
+    } finally {
+      this.sweeping = false
+    }
+  }
+
+  /**
+   * #327: brings this tenant's active reader intents matching `where` in step with Stripe (an overdue one is
+   * stopped there). Never throws: one Stripe could not stop stays active, and the caller's own checks refuse.
+   */
+  async syncReaderIntents(tenantId: string, where: Prisma.PaymentIntentWhereInput): Promise<void> {
+    const rows = await this.plane().$transaction(async (tx) => {
+      await setTenantContext(tx, tenantId)
+      return tx.paymentIntent.findMany({ where: { AND: [where, LIVE_READER_INTENT, { tenantId, status: { in: [...ACTIVE_INTENT_STATUSES] } }] } })
+    })
+    for (const row of rows) await this.syncQuietly(row)
+  }
+
+  private syncQuietly(intent: IntentBase): Promise<void> {
+    return this.syncReaderIntent(intent.tenantId, intent).catch((error: unknown) => {
+      this.logger.error(`Reader intent ${intent.id} not synced with Stripe: ${error instanceof Error ? error.message : String(error)}`)
+    })
+  }
+
   /**
    * POST bills/:id/intents. Owner-unrestricted like finalize (a cashier
    * settling is often not the waiter who owns the order). Idempotent per
@@ -82,6 +145,8 @@ export class PaymentIntentsService {
    * never exceed what is still due after every tender already on the bill.
    */
   async createIntent(staff: PosPrincipal, billId: string, dto: CreatePaymentIntentDto): Promise<{ view: PaymentIntentView; created: boolean }> {
+    // #327/#328: reader intents on this bill or the chosen reader are synced first - an overdue one is stopped at Stripe.
+    await this.syncReaderIntents(staff.tenantId, { OR: [{ billId }, ...(dto.readerId ? [onReader(dto.readerId)] : [])] })
     const plane = this.plane()
     const result = await plane.$transaction(async (tx): Promise<{ view: PaymentIntentView; created: boolean; start?: ReaderStart }> => {
       await setTenantContext(tx, staff.tenantId)
@@ -133,6 +198,12 @@ export class PaymentIntentsService {
         if (!dto.readerId) throw new BadRequestException({ code: 'reader_required', message: 'Choose the card reader to take this payment on' })
         const reader = await tx.cardReader.findFirst({ where: { id: dto.readerId, tenantId: staff.tenantId, outletId: bill.outletId } })
         if (!reader) throw new NotFoundException({ code: 'not_found', message: 'No such card reader at this outlet' })
+        // #328: one payment per reader - a second processPaymentIntent replaces the first on the reader while its till
+        // keeps waiting. The reader row lock makes two tills sending to it at once take turns.
+        await tx.$queryRaw`SELECT id FROM card_readers WHERE id = ${reader.id}::uuid FOR UPDATE`
+        if ((await tx.paymentIntent.count({ where: { AND: [{ tenantId: staff.tenantId }, holdsReader(), onReader(reader.id)] } })) > 0) {
+          throw new ConflictException({ code: 'reader_busy', message: `${reader.label} is taking another payment - wait for it to finish or cancel it on that till` })
+        }
         try {
           // Reserved as `created` before Stripe is called (the partial unique index keeps it the bill's only active intent).
           const intent = await tx.paymentIntent.create({
@@ -266,7 +337,7 @@ export class PaymentIntentsService {
   }
 
   /** The Stripe account and reader behind a Stripe reader intent (the reader may since have been removed). */
-  private async readerContext(tenantId: string, intent: IntentRow): Promise<{ accountId: string | null; stripeReaderId: string | null }> {
+  private async readerContext(tenantId: string, intent: IntentBase): Promise<{ accountId: string | null; stripeReaderId: string | null }> {
     const readerId = (intent.clientPayload as { readerId?: string } | null)?.readerId
     return this.plane().$transaction(async (tx) => {
       await setTenantContext(tx, tenantId)
@@ -280,9 +351,10 @@ export class PaymentIntentsService {
    * #286: brings a Stripe reader intent in step with Stripe. Money and declines go through the guest
    * card path's applyStripeIntent (the same matching checks and confirmIntent CAS as the webhook). A
    * reader action that failed without a card decline (customer cancelled, timed out) fails the intent
-   * with Stripe's message. Past its expiry it is cancelled at Stripe before the read path expires it.
+   * with Stripe's message. #327: past its expiry it is stopped at Stripe and only then expired - the
+   * read paths never expire it (intent-core's LIVE_READER_INTENT).
    */
-  private async syncReaderIntent(tenantId: string, intent: IntentRow): Promise<void> {
+  private async syncReaderIntent(tenantId: string, intent: IntentBase): Promise<void> {
     // An expired one is still read (a late capture is money - ADR-011), but never cancelled from here.
     if (!isStripeReaderIntent(intent) || !intent.providerRef || !(isIntentActive(intent) || intent.status === 'expired')) return
     const { accountId, stripeReaderId } = await this.readerContext(tenantId, intent)
@@ -291,29 +363,36 @@ export class PaymentIntentsService {
     const opts = { stripeAccount: accountId }
     const pi = await stripe.paymentIntents.retrieve(intent.providerRef, {}, opts)
     if ((await this.cards.applyStripeIntent(pi, accountId)) === 'applied') return
-    if (pi.status !== 'requires_payment_method' || !stripeReaderId || !isIntentActive(intent)) return
+    // A card mid-charge (processing) is left for the next look; any other unpaid state can be stopped.
+    if (pi.status === 'processing' || pi.status === 'succeeded' || !isIntentActive(intent)) return
 
-    const reader = await stripe.terminal.readers.retrieve(stripeReaderId, {}, opts)
-    const action = reader.deleted ? null : reader.action
+    const reader = stripeReaderId ? await stripe.terminal.readers.retrieve(stripeReaderId, {}, opts).catch(() => null) : null
+    const action = !reader || reader.deleted ? null : reader.action
     const failedHere = action?.type === 'process_payment_intent' && action.process_payment_intent?.payment_intent === pi.id && action.status === 'failed'
-    if (failedHere || intent.expiresAt <= new Date()) {
-      // Settled meanwhile? Then the cancel is refused and the capture is applied instead.
-      if (await this.cancelAtStripe(tenantId, intent, accountId, stripeReaderId)) return
-      if (failedHere) {
-        await this.plane().$transaction(async (tx) => {
-          await setTenantContext(tx, tenantId)
-          await failIntent(tx, intent.id, action?.failure_message ?? 'The card reader could not take the payment')
-        })
-      }
-    }
+    if (!failedHere && intent.expiresAt > new Date()) return
+    // Settled meanwhile? Then the cancel is refused and the capture is applied instead.
+    if (await this.cancelAtStripe(tenantId, intent, accountId, stripeReaderId)) return
+    await this.plane().$transaction(async (tx) => {
+      await setTenantContext(tx, tenantId)
+      if (failedHere) await failIntent(tx, intent.id, action?.failure_message ?? 'The card reader could not take the payment')
+      else await tx.paymentIntent.updateMany({ where: { id: intent.id, status: { in: [...ACTIVE_INTENT_STATUSES] } }, data: { status: 'expired', failureReason: 'timed_out' } })
+    })
   }
 
-  /** Clears the reader and cancels the PaymentIntent. True when Stripe refused because the money already moved (then settled). */
-  private async cancelAtStripe(tenantId: string, intent: IntentRow, accountId: string, stripeReaderId: string | null): Promise<boolean> {
+  /**
+   * Clears the reader and cancels the PaymentIntent. True when Stripe refused because the money already moved (then settled).
+   * #327: the reader is cleared only while it still holds this payment - it may since have been handed another.
+   */
+  private async cancelAtStripe(tenantId: string, intent: IntentBase, accountId: string, stripeReaderId: string | null): Promise<boolean> {
     const stripe = this.stripe.client()
     const opts = { stripeAccount: accountId }
-    if (stripeReaderId) await stripe.terminal.readers.cancelAction(stripeReaderId, {}, opts).catch(() => undefined)
     if (!intent.providerRef) return false
+    // A deleted reader or a failed read never blocks cancelling the PaymentIntent.
+    const reader = stripeReaderId ? await stripe.terminal.readers.retrieve(stripeReaderId, {}, opts).catch(() => null) : null
+    const action = !reader || reader.deleted ? null : reader.action
+    if (stripeReaderId && action?.type === 'process_payment_intent' && action.process_payment_intent?.payment_intent === intent.providerRef) {
+      await stripe.terminal.readers.cancelAction(stripeReaderId, {}, opts).catch(() => undefined)
+    }
     try {
       await stripe.paymentIntents.cancel(intent.providerRef, {}, opts)
       return false
@@ -326,7 +405,7 @@ export class PaymentIntentsService {
     }
   }
 
-  /** GET payment-intents/:id - the settle screen's poll; expires lazily. #286: a Stripe reader intent syncs from Stripe first. */
+  /** GET payment-intents/:id - the settle screen's poll; expires lazily. #286: a Stripe reader intent syncs from Stripe first (#327: stopped there once overdue). */
   async getIntent(staff: PosPrincipal, intentId: string): Promise<PaymentIntentView> {
     const plane = this.plane()
     const intent = await plane.$transaction(async (tx) => {
@@ -340,13 +419,13 @@ export class PaymentIntentsService {
   /**
    * GET bills/:id/intents/active - the settle screen's resume after a reload: the bill's newest
    * still-open card terminal intent at this outlet (synced from Stripe for a reader intent, so it
-   * may come back already settled), or null.
+   * may come back already settled), or null. #327: an overdue reader intent is found too - its sync stops it at Stripe.
    */
   async activeForBill(staff: PosPrincipal, billId: string): Promise<{ intent: PaymentIntentView | null }> {
     const row = await this.plane().$transaction(async (tx) => {
       await setTenantContext(tx, staff.tenantId)
       return tx.paymentIntent.findFirst({
-        where: { tenantId: staff.tenantId, billId, outletId: staff.outletId, rail: 'card_terminal', status: { in: [...ACTIVE_INTENT_STATUSES] }, expiresAt: { gt: new Date() } },
+        where: { tenantId: staff.tenantId, billId, outletId: staff.outletId, rail: 'card_terminal', status: { in: [...ACTIVE_INTENT_STATUSES] }, OR: [{ expiresAt: { gt: new Date() } }, LIVE_READER_INTENT] },
         orderBy: { createdAt: 'desc' },
         select: { id: true },
       })
@@ -357,13 +436,16 @@ export class PaymentIntentsService {
   /** GET outlets/:outletId/card-readers (#286) - the readers the POS can send a payment to; empty while the simulated terminal applies. */
   async listReaders(staff: PosPrincipal, outletId: string): Promise<{ readers: CardReaderView[] }> {
     if (outletId !== staff.outletId) throw new ForbiddenException({ code: 'outlet_mismatch', message: 'Not your outlet' })
-    const { terminal, rows } = await this.plane().$transaction(async (tx) => {
+    const { terminal, rows, busy } = await this.plane().$transaction(async (tx) => {
       await setTenantContext(tx, staff.tenantId)
       const terminal = await stripeTerminalFor(tx, staff.tenantId, outletId)
       const rows = terminal ? await tx.cardReader.findMany({ where: { tenantId: staff.tenantId, outletId }, include: { outlet: { select: { name: true } } }, orderBy: { createdAt: 'asc' } }) : []
-      return { terminal, rows }
+      // #328: readers another payment is waiting on.
+      const busy = terminal ? await tx.paymentIntent.findMany({ where: { AND: [{ tenantId: staff.tenantId, outletId }, holdsReader()] }, select: { clientPayload: true } }) : []
+      return { terminal, rows, busy }
     })
-    return { readers: terminal ? await this.readers.views(terminal.accountId, rows) : [] }
+    const busyIds = new Set(busy.flatMap((intent) => (intent.clientPayload as { readerId?: string } | null)?.readerId ?? []))
+    return { readers: terminal ? await this.readers.views(terminal.accountId, rows, busyIds) : [] }
   }
 
   /** POST payment-intents/:id/cancel - idempotent on an already-over intent; refuses to cancel money that moved. */
@@ -400,9 +482,9 @@ export class PaymentIntentsService {
     const plane = this.plane()
     return plane.$transaction(async (tx) => {
       await setTenantContext(tx, staff.tenantId)
-      // One sweep for the whole outlet rather than expireIfDue per row.
+      // One sweep for the whole outlet rather than expireIfDue per row (#327: never a live reader intent, like expireIfDue).
       await tx.paymentIntent.updateMany({
-        where: { tenantId: staff.tenantId, outletId, status: { in: [...ACTIVE_INTENT_STATUSES] }, expiresAt: { lte: new Date() } },
+        where: { tenantId: staff.tenantId, outletId, status: { in: [...ACTIVE_INTENT_STATUSES] }, expiresAt: { lte: new Date() }, NOT: LIVE_READER_INTENT },
         data: { status: 'expired', failureReason: 'timed_out' },
       })
       // Issue #134: a linked terminal drains only its own queue.

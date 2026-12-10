@@ -28,6 +28,8 @@ export interface CardReaderView {
   serialNumber: string
   status: 'online' | 'offline' | 'unknown'
   simulated: boolean
+  // #328: a POS payment is waiting on this reader - another bill cannot be sent to it (always false outside the POS list).
+  busy: boolean
 }
 
 export interface ShippingAddress {
