@@ -5,6 +5,7 @@
 //    Stripe; decline / cancel / simulate; the Connect webhook settles it; no readers = simulated as before
 //  - owner: overview, an order charged now (paid / payment_failed / not_for_sale / card_not_on_file)
 //  - ops orders: cross-tenant list, forward-only PATCH, cancel refunds; platform invoice webhook
+//  - #331: a Test-mode tenant on the Stripe sandbox (a second fake = the sandbox client), then switched Live
 import { INestApplication } from '@nestjs/common'
 import { Test } from '@nestjs/testing'
 import * as argon2 from 'argon2'
@@ -18,6 +19,7 @@ import { PaymentIntentsService } from '../src/pos/payments/intents.service'
 
 const ACCOUNT = 'acct_e2e_readers'
 const CONNECT_SECRET = 'whsec_connect_readers'
+const SANDBOX_CONNECT_SECRET = 'whsec_connect_sandbox_readers'
 const PLATFORM_SECRET = 'whsec_platform_readers'
 const OPERATOR_EMAIL = 'card-readers-operator@restiq.example'
 
@@ -43,6 +45,7 @@ interface IntentBody {
   readerId: string | null
   readerLabel: string | null
   tenderId: string | null
+  livemode: boolean
 }
 interface OrderBody {
   id: string
@@ -67,7 +70,8 @@ class FakeStripe {
   readonly intents = new Map<string, FakePi>()
   readonly readers = new Map<string, FakeReader>()
   payFails: string | null = null
-  private n = 0
+  // #331: the sandbox fake counts from elsewhere so its Stripe ids never collide with the live fake's.
+  constructor(private n = 0) {}
   private record(method: string, ...args: unknown[]) {
     this.calls.push({ method, args })
   }
@@ -78,7 +82,11 @@ class FakeStripe {
       this.intents.set(pi.id, pi)
       return Promise.resolve(pi)
     },
-    retrieve: (id: string) => Promise.resolve({ ...this.intents.get(id) }),
+    // amount_received / latest_charge: what a card refund reads (#331's refund test).
+    retrieve: (id: string) => {
+      const pi = this.intents.get(id)!
+      return Promise.resolve({ ...pi, amount_received: pi.status === 'succeeded' ? pi.amount : 0, latest_charge: null })
+    },
     cancel: (id: string, _p: unknown, options: unknown) => {
       this.record('paymentIntents.cancel', id, options)
       const pi = this.intents.get(id)!
@@ -244,8 +252,17 @@ describe('#286 card readers and reader orders (e2e)', () => {
   let prisma: PrismaClient
   let httpServer: Parameters<typeof request>[0]
   let stripe: FakeStripe
+  // #331: the sandbox client (StripeService.client('test')).
+  let sandbox: FakeStripe
   let opsToken: string
-  const saved = { sk: process.env.STRIPE_SECRET_KEY, connect: process.env.STRIPE_CONNECT_WEBHOOK_SECRET, platform: process.env.STRIPE_WEBHOOK_SECRET, sim: process.env.PAYMENTS_SIMULATOR }
+  const saved = {
+    sk: process.env.STRIPE_SECRET_KEY,
+    connect: process.env.STRIPE_CONNECT_WEBHOOK_SECRET,
+    platform: process.env.STRIPE_WEBHOOK_SECRET,
+    sim: process.env.PAYMENTS_SIMULATOR,
+    testSk: process.env.STRIPE_TEST_SECRET_KEY,
+    testConnect: process.env.STRIPE_TEST_CONNECT_WEBHOOK_SECRET,
+  }
   const signer = new Stripe('sk_test_never_called')
 
   beforeAll(async () => {
@@ -259,7 +276,7 @@ describe('#286 card readers and reader orders (e2e)', () => {
     const real = new StripeService()
     const moduleRef = await Test.createTestingModule({ imports: [AppModule] })
       .overrideProvider(StripeService)
-      .useValue({ client: () => stripe, constructEvent: real.constructEvent.bind(real) })
+      .useValue({ client: (mode?: string) => (mode === 'test' ? sandbox : stripe), constructEvent: real.constructEvent.bind(real) })
       .compile()
     app = moduleRef.createNestApplication({ rawBody: true })
     await app.init()
@@ -271,7 +288,14 @@ describe('#286 card readers and reader orders (e2e)', () => {
     await prisma.readerPrice.updateMany({ data: { priceMinor: null } })
     await app.close()
     await prisma.$disconnect()
-    for (const [name, value] of [['STRIPE_SECRET_KEY', saved.sk], ['STRIPE_CONNECT_WEBHOOK_SECRET', saved.connect], ['STRIPE_WEBHOOK_SECRET', saved.platform], ['PAYMENTS_SIMULATOR', saved.sim]] as const) {
+    for (const [name, value] of [
+      ['STRIPE_SECRET_KEY', saved.sk],
+      ['STRIPE_CONNECT_WEBHOOK_SECRET', saved.connect],
+      ['STRIPE_WEBHOOK_SECRET', saved.platform],
+      ['PAYMENTS_SIMULATOR', saved.sim],
+      ['STRIPE_TEST_SECRET_KEY', saved.testSk],
+      ['STRIPE_TEST_CONNECT_WEBHOOK_SECRET', saved.testConnect],
+    ] as const) {
       if (value === undefined) delete process.env[name]
       else process.env[name] = value
     }
@@ -279,14 +303,18 @@ describe('#286 card readers and reader orders (e2e)', () => {
 
   beforeEach(async () => {
     stripe = new FakeStripe()
+    sandbox = new FakeStripe(1000)
     process.env.PAYMENTS_SIMULATOR = 'off'
+    // #331: no sandbox unless a test turns it on.
+    delete process.env.STRIPE_TEST_SECRET_KEY
+    delete process.env.STRIPE_TEST_CONNECT_WEBHOOK_SECRET
     await wipe(prisma)
   })
 
   const ops = (req: request.Test) => req.set('Authorization', `Bearer ${opsToken}`)
   const authed = (req: request.Test, token: string) => req.set('Authorization', `Bearer ${token}`)
 
-  async function tenant(opts: { country?: 'AU' | 'IN'; live?: boolean; active?: boolean; name?: string } = {}) {
+  async function tenant(opts: { country?: 'AU' | 'IN'; live?: boolean; active?: boolean; name?: string; sandbox?: boolean } = {}) {
     const tenantId = uuidv7()
     const country = opts.country ?? 'IN'
     await prisma.tenantRegistryEntry.create({ data: { tenantId, region: 'in-mumbai', lifecycle: 'active' } })
@@ -305,10 +333,20 @@ describe('#286 card readers and reader orders (e2e)', () => {
         liveSince: opts.live === false ? null : new Date(Date.now() - 60_000),
       },
     })
-    await prisma.tenantPaymentAccount.create({ data: { tenantId, stripeAccountId: `${ACCOUNT}_${tenantId.slice(-6)}`, cardPaymentsActive: opts.active ?? true, feePercentBps: 250, feeFixedMinor: 30n } })
+    const sandboxAccountId = `${ACCOUNT}_sbx_${tenantId.slice(-6)}`
+    await prisma.tenantPaymentAccount.create({
+      data: {
+        tenantId,
+        stripeAccountId: `${ACCOUNT}_${tenantId.slice(-6)}`,
+        cardPaymentsActive: opts.active ?? true,
+        feePercentBps: 250,
+        feeFixedMinor: 30n,
+        ...(opts.sandbox ? { testStripeAccountId: sandboxAccountId, testCardPaymentsActive: true } : {}),
+      },
+    })
     const brand = await prisma.brand.create({ data: { tenantId, name: 'Brand' } })
     const outlet = await prisma.outlet.create({ data: { tenantId, brandId: brand.id, name: 'Main', address: 'A1', type: 'dine_in', timezone: country === 'AU' ? 'Australia/Sydney' : 'Asia/Kolkata' } })
-    return { tenantId, outletId: outlet.id, accountId: `${ACCOUNT}_${tenantId.slice(-6)}` }
+    return { tenantId, outletId: outlet.id, accountId: `${ACCOUNT}_${tenantId.slice(-6)}`, sandboxAccountId }
   }
 
   function register(tenantId: string, body: object) {
@@ -317,8 +355,8 @@ describe('#286 card readers and reader orders (e2e)', () => {
   const ADDRESS = { line1: '1 MG Road', city: 'Bengaluru', state: 'KA', postcode: '560001' }
 
   /** An IN tenant with an open 2 x 10000 bill, a cashier and (optionally) one registered reader. */
-  async function openBill(opts: { live?: boolean; reader?: boolean } = {}) {
-    const t = await tenant({ live: opts.live })
+  async function openBill(opts: { live?: boolean; reader?: boolean; sandbox?: boolean } = {}) {
+    const t = await tenant({ live: opts.live, sandbox: opts.sandbox })
     const floor = await prisma.floor.create({ data: { tenantId: t.tenantId, outletId: t.outletId, name: 'Ground' } })
     const table = await prisma.diningTable.create({ data: { tenantId: t.tenantId, floorId: floor.id, label: 'T1', x: 0, y: 0, width: 10, height: 10, shape: 'square', seatCapacity: 4 } })
     const role = await prisma.role.create({ data: { tenantId: t.tenantId, name: 'Cashier', isSystem: true, isManager: false } })
@@ -674,6 +712,107 @@ describe('#286 card readers and reader orders (e2e)', () => {
       expect(res.status, JSON.stringify(res.body)).toBe(201)
       expect(stripe.intents.get(second.providerRef!)?.status).toBe('canceled')
       expect((await prisma.paymentIntent.findUniqueOrThrow({ where: { id: second.id } })).status).toBe('expired')
+    })
+  })
+
+  describe('#331 a Test-mode tenant runs on the Stripe sandbox', () => {
+    beforeEach(() => {
+      process.env.STRIPE_TEST_SECRET_KEY = 'sk_test_sandbox_never_called'
+      process.env.STRIPE_TEST_CONNECT_WEBHOOK_SECRET = SANDBOX_CONNECT_SECRET
+    })
+
+    function connectEvent(pi: FakePi, account: string, secret: string, livemode: boolean) {
+      const payload = JSON.stringify({ id: `evt_${uuidv7()}`, object: 'event', type: 'payment_intent.succeeded', livemode, account, data: { object: pi } })
+      return request(httpServer).post('/webhooks/stripe/connect').set('Content-Type', 'application/json').set('Stripe-Signature', signer.webhooks.generateTestHeaderString({ payload, secret })).send(payload)
+    }
+
+    async function managerPin(tenantId: string): Promise<string> {
+      const role = await prisma.role.create({ data: { tenantId, name: 'Manager', isSystem: true, isManager: true } })
+      await prisma.staffUser.create({ data: { tenantId, roleId: role.id, name: 'Meera Manager', pinHash: await argon2.hash('2468') } })
+      return '2468'
+    }
+
+    it('reader, payment, webhook and refund on the sandbox; once Live, new ones are live and the sandbox payment still refunds there', async () => {
+      const b = await openBill({ live: false, sandbox: true })
+      // Registered on the sandbox account and the outlet's sandbox Terminal Location.
+      expect(sandbox.method('locations.create')[0].args[1]).toEqual({ stripeAccount: b.sandboxAccountId })
+      expect(sandbox.method('readers.create')[0].args[1]).toEqual({ stripeAccount: b.sandboxAccountId })
+      expect(stripe.calls).toEqual([])
+      expect(await prisma.outlet.findUniqueOrThrow({ where: { id: b.outletId } })).toMatchObject({ stripeTerminalLocationId: null, testStripeTerminalLocationId: expect.stringMatching(/^tml_/) as string })
+      expect(await prisma.cardReader.findUniqueOrThrow({ where: { id: b.reader!.id } })).toMatchObject({ livemode: false })
+      expect((await authed(request(httpServer).get(`/pos/v1/outlets/${b.outletId}/card-readers`), b.token)).body).toEqual({ readers: [expect.objectContaining({ id: b.reader!.id })] })
+
+      // The POS payment runs on the sandbox client and account.
+      const sent = await sendToReader(b.billId, b.token, b.totalMinor, b.reader!.id)
+      expect(sent.status, JSON.stringify(sent.body)).toBe(201)
+      const intent = sent.body as IntentBody
+      expect(intent).toMatchObject({ provider: 'stripe', status: 'pending', livemode: false })
+      expect(sandbox.method('paymentIntents.create')[0].args[1]).toMatchObject({ stripeAccount: b.sandboxAccountId })
+      expect(stripe.calls).toEqual([])
+      expect(await prisma.paymentIntent.findUniqueOrThrow({ where: { id: intent.id } })).toMatchObject({ livemode: false })
+
+      // The Connect webhook: the live secret never settles a sandbox payment; the sandbox secret needs a sandbox event.
+      const pi = sandbox.intents.get(intent.providerRef!)!
+      pi.status = 'succeeded'
+      expect((await connectEvent(pi, b.sandboxAccountId, CONNECT_SECRET, false)).body).toEqual({ received: true, result: 'ignored' })
+      expect((await connectEvent(pi, b.sandboxAccountId, SANDBOX_CONNECT_SECRET, true)).status).toBe(400)
+      expect((await connectEvent(pi, b.sandboxAccountId, 'whsec_someone_else', false)).status).toBe(400)
+      expect((await connectEvent(pi, b.sandboxAccountId, SANDBOX_CONNECT_SECRET, false)).body).toEqual({ received: true, result: 'applied' })
+      expect(await prisma.tender.count({ where: { billId: b.billId, method: 'card_terminal' } })).toBe(1)
+      expect((await authed(request(httpServer).post(`/pos/v1/bills/${b.billId}/finalize`), b.token).send({ tenders: [] })).status).toBe(200)
+
+      // The operator switches the restaurant Live: its sandbox reader is no longer offered anywhere.
+      const live = await ops(request(httpServer).post(`/ops/v1/tenants/${b.tenantId}/mode`)).send({ mode: 'live', reason: 'Sandbox checks done' })
+      expect(live.status, JSON.stringify(live.body)).toBe(200)
+      expect((await ops(request(httpServer).get(`/ops/v1/tenants/${b.tenantId}/card-readers`))).body).toEqual({ readers: [] })
+      expect((await authed(request(httpServer).get(`/pos/v1/outlets/${b.outletId}/card-readers`), b.token)).body).toEqual({ readers: [] })
+
+      // A live reader (the outlet's live location is made now) and a new payment run live.
+      const liveReader = await register(b.tenantId, { outletId: b.outletId, label: 'Live counter', registrationCode: 'simulated-wpe', address: ADDRESS })
+      expect(liveReader.status, JSON.stringify(liveReader.body)).toBe(201)
+      expect(stripe.method('readers.create')[0].args[1]).toEqual({ stripeAccount: b.accountId })
+      const next = await secondBill(b)
+      expect((await sendToReader(next.id, b.token, next.totalMinor, b.reader!.id)).status).toBe(404)
+      const livePayment = await sendToReader(next.id, b.token, next.totalMinor, (liveReader.body as { reader: ReaderBody }).reader.id)
+      expect(livePayment.body).toMatchObject({ provider: 'stripe', status: 'pending', livemode: true })
+      expect(stripe.method('paymentIntents.create')[0].args[1]).toMatchObject({ stripeAccount: b.accountId })
+      expect(sandbox.method('paymentIntents.create')).toHaveLength(1)
+
+      // The sandbox payment still refunds - on the sandbox.
+      const pin = await managerPin(b.tenantId)
+      const refund = await authed(request(httpServer).post(`/pos/v1/bills/${b.billId}/refund`), b.token).send({ managerPin: pin, reason: 'Test refund' })
+      expect(refund.status, JSON.stringify(refund.body)).toBe(201)
+      expect(sandbox.method('refunds.create')).toHaveLength(1)
+      expect(sandbox.method('refunds.create')[0].args[1]).toMatchObject({ stripeAccount: b.sandboxAccountId })
+      expect(stripe.method('refunds.create')).toHaveLength(0)
+    })
+
+    it('a Test-mode tenant on a server with no sandbox key keeps the simulated terminal, exactly as before', async () => {
+      delete process.env.STRIPE_TEST_SECRET_KEY
+      process.env.PAYMENTS_SIMULATOR = 'on'
+      const b = await openBill({ live: false, sandbox: true })
+      // Readers register on the live account, as before #331.
+      expect(stripe.method('readers.create')[0].args[1]).toEqual({ stripeAccount: b.accountId })
+      await prisma.device.create({ data: { tenantId: b.tenantId, outletId: b.outletId, label: 'Terminal', type: 'terminal', hardwareKeyFingerprint: `fp-${uuidv7()}`, enrolledAt: new Date() } })
+      expect((await authed(request(httpServer).get(`/pos/v1/outlets/${b.outletId}/card-readers`), b.token)).body).toEqual({ readers: [] })
+      const res = await sendToReader(b.billId, b.token, b.totalMinor, b.reader!.id)
+      expect(res.body).toMatchObject({ provider: 'simulated', livemode: true, client: { simulated: true } })
+      expect(sandbox.calls).toEqual([])
+    })
+
+    it('a Live tenant is untouched by the sandbox key', async () => {
+      const b = await openBill({ sandbox: true })
+      expect(stripe.method('readers.create')[0].args[1]).toEqual({ stripeAccount: b.accountId })
+      expect(await prisma.cardReader.findUniqueOrThrow({ where: { id: b.reader!.id } })).toMatchObject({ livemode: true })
+      const res = await sendToReader(b.billId, b.token, b.totalMinor, b.reader!.id)
+      expect(res.body).toMatchObject({ provider: 'stripe', livemode: true })
+      expect(stripe.method('paymentIntents.create')[0].args[1]).toMatchObject({ stripeAccount: b.accountId })
+      // A live event signed with the sandbox secret is refused.
+      const pi = stripe.intents.get((res.body as IntentBody).providerRef!)!
+      pi.status = 'succeeded'
+      expect((await connectEvent(pi, b.accountId, SANDBOX_CONNECT_SECRET, true)).status).toBe(400)
+      expect((await connectEvent(pi, b.accountId, CONNECT_SECRET, true)).body).toEqual({ received: true, result: 'applied' })
+      expect(sandbox.calls).toEqual([])
     })
   })
 

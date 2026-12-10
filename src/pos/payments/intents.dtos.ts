@@ -68,4 +68,6 @@ export interface PaymentIntentView {
   // #286: the Stripe card reader a card_terminal intent was sent to; null for the simulated terminal.
   readerId: string | null
   readerLabel: string | null
+  // #331: false = a Stripe sandbox payment (Test-mode restaurant); true for live and simulated ones.
+  livemode: boolean
 }

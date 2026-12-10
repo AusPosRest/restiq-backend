@@ -1,5 +1,14 @@
 # Architecture decisions
 
+## 2026-12-10 - Test-mode restaurants run on Stripe's sandbox - #331
+
+**Decision:** with a sandbox key on the server (`STRIPE_TEST_SECRET_KEY`), a restaurant in Test mode uses Stripe's sandbox - a second connected account, Terminal Locations and readers - instead of the built-in fake terminal. Anything new takes the tenant's current mode (`stripeModeFor`); anything already made (a payment intent, a reader) keeps its row's `livemode`. Switching to Live deletes nothing.
+
+**Why:**
+- Owners need to try real Stripe flows (readers, phone payments, declines, refunds) before paying real money, and Stripe's sandbox and live are separate worlds (keys, accounts, readers, webhook secrets), so one account id per tenant cannot serve both.
+- Keeping the row's mode for later calls means a sandbox payment in flight or refunded after going Live still reaches the sandbox.
+- Known ceilings: the restaurant onboards with Stripe twice (sandbox, then live); a physical reader registered on the sandbox must be registered again when going Live. Sandbox readers and the sandbox account stay in the database, unused, after the switch.
+
 ## 2026-12-10 - A Stripe reader payment ends only when Stripe has stopped it (amends ADR-010) - #327
 
 **Decision:** lazy expiry on read (ADR-010) no longer applies to a payment that reached a Stripe reader. It stays active past `expiresAt` until `syncReaderIntent` has cancelled the PaymentIntent and cleared the reader; a 30 s server sweep does this when no till is looking.

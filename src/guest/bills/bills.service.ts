@@ -20,7 +20,7 @@ import type { Order, Prisma, TableSession } from '../../generated/prisma/client'
 import { buildInvoiceView, commitFinalize, createOrGetBillRecord, createTenderRecord, loadBill, lockBill, refreshOpenBillTotals, toBillView } from '../../pos/bills'
 import type { BillWithTenders, InvoiceView } from '../../pos/bills'
 import { confirmIntent } from '../../pos/payments'
-import { GuestPrincipal, paymentsSimulatorFor, RegionRegistryService, tenantInTestMode, uuidv7 } from '../../platform'
+import { accountFor, GuestPrincipal, paymentsSimulatorFor, RegionRegistryService, stripeModeFor, uuidv7 } from '../../platform'
 import { isSessionInactive } from '../sessions/sessions.service'
 import { setTenantContext } from '../tenant-context'
 import { BillShareView, CARD_PAYMENT_METHODS, CardPaymentsView, GuestBillView, SimulatedPaymentDto } from './bills.dtos'
@@ -74,15 +74,20 @@ export function providerUnavailable(): ConflictException {
  * #284: what the phone needs to take a real card payment, or null. Only a Live tenant (Test mode
  * keeps the simulator) whose Stripe account last read as active, on a server with Stripe keys.
  * A kiosk (table-less) session never gets it - kiosk card is the reader's job.
+ * #331: a Test-mode tenant gets the same on the Stripe sandbox (sandbox keys and account) when the
+ * server has a sandbox key; without one it keeps the simulator, as before.
  */
 export async function cardPaymentsFor(tx: Tx, guest: Pick<GuestPrincipal, 'tenantId' | 'tableId'>): Promise<CardPaymentsView | null> {
-  const publishableKey = process.env.STRIPE_PUBLISHABLE_KEY
-  if (guest.tableId === null || !publishableKey || !process.env.STRIPE_SECRET_KEY) return null
-  if (await tenantInTestMode(tx, guest.tenantId)) return null
+  if (guest.tableId === null) return null
+  const mode = await stripeModeFor(tx, guest.tenantId)
+  if (!mode) return null
+  const publishableKey = mode === 'test' ? process.env.STRIPE_TEST_PUBLISHABLE_KEY : process.env.STRIPE_PUBLISHABLE_KEY
+  if (!publishableKey || !(mode === 'test' ? process.env.STRIPE_TEST_SECRET_KEY : process.env.STRIPE_SECRET_KEY)) return null
   const account = await tx.tenantPaymentAccount.findUnique({ where: { tenantId: guest.tenantId } })
-  if (!account?.stripeAccountId || !account.cardPaymentsActive) return null
+  const { accountId, cardPaymentsActive } = accountFor(account, mode)
+  if (!account || !accountId || !cardPaymentsActive) return null
   const methods = account.allowedMethods.filter((m): m is CardPaymentsView['allowedMethods'][number] => (CARD_PAYMENT_METHODS as readonly string[]).includes(m))
-  return { provider: 'stripe', publishableKey, stripeAccountId: account.stripeAccountId, allowedMethods: methods.includes('card') ? methods : ['card', ...methods] }
+  return { provider: 'stripe', publishableKey, stripeAccountId: accountId, allowedMethods: methods.includes('card') ? methods : ['card', ...methods] }
 }
 
 function toShareView(row: { guestId: string; guestName: string; amountMinor: bigint; status: BillShareView['status']; payerPhone: string | null; paidAt: Date | null }): BillShareView {

@@ -3,10 +3,13 @@
 // Settings live in the tenant's region plane; the account's status is read live
 // from Stripe on every view. #284: whether card payments are active is also kept
 // on the row (cardPaymentsActive) so guest bill reads never call Stripe.
+// #331: a Test-mode tenant on a server with a sandbox key gets a separate sandbox account; every
+// call here works on the account of the tenant's current mode (Test mode without a sandbox key: the
+// live account, as before).
 import { Injectable, NotFoundException } from '@nestjs/common'
 import type Stripe from 'stripe'
 import type { Prisma, PrismaClient, TenantPaymentAccount } from '../../generated/prisma/client'
-import { OpsPrincipal, PrismaService, RegionRegistryService, StripeService } from '../../platform'
+import { accountFor, OpsPrincipal, PrismaService, RegionRegistryService, StripeMode, stripeModeFor, StripeService } from '../../platform'
 import { PaymentMethod, UpdatePaymentsDto } from './payments.dtos'
 
 export type PaymentsStatus = 'not_connected' | 'onboarding' | 'restricted' | 'active'
@@ -24,6 +27,10 @@ export interface PaymentsView {
   feePercentBps: number
   feeFixedMinor: string
   currency: 'AUD' | 'INR'
+  /** #331: the Stripe world this view (and the account above) is in - 'test' = the sandbox, for a Test-mode tenant. */
+  mode: StripeMode
+  /** #331: the server has a sandbox key, so a Test-mode tenant onboards on the sandbox. */
+  sandboxAvailable: boolean
 }
 
 export interface PaymentRequirement {
@@ -136,16 +143,16 @@ export class PaymentsService {
 
   async get(tenantId: string): Promise<{ payments: PaymentsView }> {
     const plane = await this.resolvePlane(tenantId)
-    const { tenant, row } = await this.read(plane, tenantId)
-    return { payments: await this.view(plane, tenant, row) }
+    const { tenant, row, mode } = await this.read(plane, tenantId)
+    return { payments: await this.view(plane, tenant, row, mode) }
   }
 
   async onboardingLink(tenantId: string): Promise<{ url: string; expiresAt: string; payments: PaymentsView }> {
     const plane = await this.resolvePlane(tenantId)
-    const stripe = this.stripe.client()
-    const { tenant, row: existing } = await this.read(plane, tenantId)
+    const { tenant, row: existing, mode } = await this.read(plane, tenantId)
+    const stripe = this.stripe.client(mode)
     let row = existing
-    let accountId = row?.stripeAccountId
+    let accountId = accountFor(row, mode).accountId
     if (!accountId) {
       const currency = CURRENCY[tenant.country].toLowerCase()
       // The idempotency key makes two racing first clicks create one account, not two.
@@ -162,10 +169,9 @@ export class PaymentsService {
         },
         { idempotencyKey: `restiq-connect-account-${tenantId}` },
       )
+      const data = mode === 'test' ? { testStripeAccountId: account.id } : { stripeAccountId: account.id }
       accountId = account.id
-      row = await this.inTenant(plane, tenantId, (tx) =>
-        tx.tenantPaymentAccount.upsert({ where: { tenantId }, create: { tenantId, stripeAccountId: accountId }, update: { stripeAccountId: accountId } }),
-      )
+      row = await this.inTenant(plane, tenantId, (tx) => tx.tenantPaymentAccount.upsert({ where: { tenantId }, create: { tenantId, ...data }, update: data }))
     }
     const link = await stripe.v2.core.accountLinks.create({
       account: accountId,
@@ -174,7 +180,7 @@ export class PaymentsService {
         account_onboarding: { return_url: doneUrl(tenant, 'onboarding'), refresh_url: doneUrl(tenant, 'expired') },
       },
     })
-    return { url: link.url, expiresAt: new Date(link.expires_at).toISOString(), payments: await this.view(plane, tenant, row) }
+    return { url: link.url, expiresAt: new Date(link.expires_at).toISOString(), payments: await this.view(plane, tenant, row, mode) }
   }
 
   async update(operator: OpsPrincipal, tenantId: string, dto: UpdatePaymentsDto): Promise<{ payments: PaymentsView }> {
@@ -184,26 +190,27 @@ export class PaymentsService {
       ...(dto.feePercentBps !== undefined ? { feePercentBps: dto.feePercentBps } : {}),
       ...(dto.feeFixedMinor !== undefined ? { feeFixedMinor: BigInt(dto.feeFixedMinor) } : {}),
     }
-    const { tenant, row } = await this.inTenant(plane, tenantId, async (tx) => {
+    const { tenant, row, mode } = await this.inTenant(plane, tenantId, async (tx) => {
       const tenant = await this.requireTenant(tx, tenantId)
       const row = await tx.tenantPaymentAccount.upsert({ where: { tenantId }, create: { tenantId, ...data }, update: data })
       await tx.auditEvent.create({
         data: { tenantId, actorId: operator.id, actorEmail: operator.email, action: 'payments.updated', reason: dto.reason, occurredAt: new Date() },
       })
-      return { tenant, row }
+      return { tenant, row, mode: (await stripeModeFor(tx, tenantId)) ?? 'live' }
     })
-    return { payments: await this.view(plane, tenant, row) }
+    return { payments: await this.view(plane, tenant, row, mode) }
   }
 
-  private async view(plane: PrismaClient, tenant: TenantRow, row: TenantPaymentAccount | null): Promise<PaymentsView> {
-    const accountId = row?.stripeAccountId ?? null
+  private async view(plane: PrismaClient, tenant: TenantRow, row: TenantPaymentAccount | null, mode: StripeMode): Promise<PaymentsView> {
+    const { accountId, cardPaymentsActive: storedActive } = accountFor(row, mode)
     const account = accountId
-      ? await this.stripe.client().v2.core.accounts.retrieve(accountId, { include: ['configuration.merchant', 'requirements'] })
+      ? await this.stripe.client(mode).v2.core.accounts.retrieve(accountId, { include: ['configuration.merchant', 'requirements'] })
       : null
     const status = accountStatus(account)
     const active = status.status === 'active'
-    if (row && row.cardPaymentsActive !== active) {
-      await this.inTenant(plane, tenant.id, (tx) => tx.tenantPaymentAccount.update({ where: { tenantId: tenant.id }, data: { cardPaymentsActive: active } }))
+    if (row && storedActive !== active) {
+      const data = mode === 'test' ? { testCardPaymentsActive: active } : { cardPaymentsActive: active }
+      await this.inTenant(plane, tenant.id, (tx) => tx.tenantPaymentAccount.update({ where: { tenantId: tenant.id }, data }))
     }
     return {
       tenantId: tenant.id,
@@ -217,14 +224,16 @@ export class PaymentsService {
       feePercentBps: row?.feePercentBps ?? 0,
       feeFixedMinor: (row?.feeFixedMinor ?? 0n).toString(),
       currency: CURRENCY[tenant.country],
+      mode,
+      sandboxAvailable: !!process.env.STRIPE_TEST_SECRET_KEY,
     }
   }
 
-  private read(plane: PrismaClient, tenantId: string): Promise<{ tenant: TenantRow; row: TenantPaymentAccount | null }> {
+  private read(plane: PrismaClient, tenantId: string): Promise<{ tenant: TenantRow; row: TenantPaymentAccount | null; mode: StripeMode }> {
     return plane.$transaction(async (tx) => {
       await tx.$executeRaw`SELECT set_config('app.operator_context', 'operator', true)`
       const tenant = await this.requireTenant(tx, tenantId)
-      return { tenant, row: await tx.tenantPaymentAccount.findUnique({ where: { tenantId } }) }
+      return { tenant, row: await tx.tenantPaymentAccount.findUnique({ where: { tenantId } }), mode: (await stripeModeFor(tx, tenantId)) ?? 'live' }
     })
   }
 

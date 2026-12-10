@@ -57,6 +57,7 @@ class FakeStripe {
 }
 
 const ACCOUNT = 'acct_e2e_restaurant'
+const SANDBOX_ACCOUNT = 'acct_e2e_restaurant_sandbox'
 const CONNECT_SECRET = 'whsec_connect_e2e'
 
 async function wipe(prisma: PrismaClient): Promise<void> {
@@ -124,6 +125,8 @@ describe('/guest/v1 card payments via Stripe (#284, e2e)', () => {
   let prisma: PrismaClient
   let httpServer: Parameters<typeof request>[0]
   let stripe: FakeStripe
+  // #331: the sandbox client (StripeService.client('test')).
+  let sandbox: FakeStripe
   const saved = { pk: process.env.STRIPE_PUBLISHABLE_KEY, sk: process.env.STRIPE_SECRET_KEY, wh: process.env.STRIPE_CONNECT_WEBHOOK_SECRET }
 
   beforeAll(async () => {
@@ -134,7 +137,7 @@ describe('/guest/v1 card payments via Stripe (#284, e2e)', () => {
     const real = new StripeService()
     const moduleRef = await Test.createTestingModule({ imports: [AppModule] })
       .overrideProvider(StripeService)
-      .useValue({ client: () => stripe, constructEvent: real.constructEvent.bind(real) })
+      .useValue({ client: (mode?: string) => (mode === 'test' ? sandbox : stripe), constructEvent: real.constructEvent.bind(real) })
       .compile()
     // rawBody: as main.ts - the Connect webhook verifies its signature over the raw bytes.
     app = moduleRef.createNestApplication({ rawBody: true })
@@ -154,6 +157,7 @@ describe('/guest/v1 card payments via Stripe (#284, e2e)', () => {
 
   beforeEach(async () => {
     stripe = new FakeStripe()
+    sandbox = new FakeStripe()
     await wipe(prisma)
   })
 
@@ -164,7 +168,7 @@ describe('/guest/v1 card payments via Stripe (#284, e2e)', () => {
   const authed = (req: request.Test, token: string) => req.set('Authorization', `Bearer ${token}`)
 
   /** A Live AU tenant whose Stripe account is active, a table, and an order placed by `guests` guests at 1000 each. */
-  async function liveTable(opts: { guests: number; live?: boolean; active?: boolean; kiosk?: boolean }) {
+  async function liveTable(opts: { guests: number; live?: boolean; active?: boolean; kiosk?: boolean; sandbox?: boolean }) {
     const tenantId = uuidv7()
     await prisma.tenantRegistryEntry.create({ data: { tenantId, region: 'in-mumbai', lifecycle: 'active' } })
     await prisma.tenant.create({
@@ -182,7 +186,9 @@ describe('/guest/v1 card payments via Stripe (#284, e2e)', () => {
         liveSince: opts.live === false ? null : new Date(Date.now() - 60_000),
       },
     })
-    await prisma.tenantPaymentAccount.create({ data: { tenantId, stripeAccountId: ACCOUNT, cardPaymentsActive: opts.active ?? true, feePercentBps: 250, feeFixedMinor: 30n } })
+    await prisma.tenantPaymentAccount.create({
+      data: { tenantId, stripeAccountId: ACCOUNT, cardPaymentsActive: opts.active ?? true, feePercentBps: 250, feeFixedMinor: 30n, ...(opts.sandbox ? { testStripeAccountId: SANDBOX_ACCOUNT, testCardPaymentsActive: true } : {}) },
+    })
     const brand = await prisma.brand.create({ data: { tenantId, name: 'Card Brand' } })
     const outlet = await prisma.outlet.create({ data: { tenantId, brandId: brand.id, name: 'Main', address: 'A1', type: 'dine_in', timezone: 'Australia/Sydney' } })
     await prisma.outletCapability.create({ data: { tenantId, outletId: outlet.id, key: opts.kiosk ? 'kiosk' : 'qr_ordering', enabled: true } })
@@ -248,6 +254,29 @@ describe('/guest/v1 card payments via Stripe (#284, e2e)', () => {
       expect((res.body as ErrorBody).error.code).toBe('provider_unavailable')
     }
     expect(stripe.calls).toHaveLength(0)
+  })
+
+  it('#331 a Test-mode tenant on a server with a sandbox key pays on the Stripe sandbox, settled by sync there', async () => {
+    process.env.PAYMENTS_SIMULATOR = 'off'
+    process.env.STRIPE_TEST_SECRET_KEY = 'sk_test_sandbox_never_called'
+    process.env.STRIPE_TEST_PUBLISHABLE_KEY = 'pk_test_sandbox'
+    try {
+      const { tokens, bill } = await liveTable({ guests: 1, live: false, sandbox: true })
+      expect(bill.cardPayments).toMatchObject({ publishableKey: 'pk_test_sandbox', stripeAccountId: SANDBOX_ACCOUNT })
+      const res = await authed(request(httpServer).post(`/guest/v1/bills/${bill.id}/card-payment`), tokens[0]).send({})
+      expect(res.status, JSON.stringify(res.body)).toBe(200)
+      const started = res.body as StartBody
+      expect(sandbox.calls[0]).toMatchObject({ method: 'create', options: { stripeAccount: SANDBOX_ACCOUNT } })
+      expect(await prisma.paymentIntent.findUniqueOrThrow({ where: { id: started.intentId } })).toMatchObject({ livemode: false })
+      const pi = [...sandbox.intents.values()][0]
+      pi.status = 'succeeded'
+      const synced = await authed(request(httpServer).post(`/guest/v1/card-payments/${started.intentId}/sync`), tokens[0]).send({})
+      expect((synced.body as BillBody).tenders).toEqual([expect.objectContaining({ method: 'card_online', amountMinor: bill.totalMinor })])
+      expect(stripe.calls).toHaveLength(0)
+    } finally {
+      delete process.env.STRIPE_TEST_SECRET_KEY
+      delete process.env.STRIPE_TEST_PUBLISHABLE_KEY
+    }
   })
 
   it('a share: direct charge with the platform fee, reused on a retry, settled by sync', async () => {
