@@ -43,8 +43,8 @@ import { localDateKey } from '../clock/clock.util'
 import { assertOwner, loadOrder } from '../orders/orders.service'
 import { buildInvoiceView, commitFinalize, createOrGetBillRecord, createTenderRecord, currencyForCountry, loadBill, loadTenantTaxProfile, lockBill, readStoredTaxBreakdown, refreshOpenBillTotals, toBillView } from './bill-core'
 import { computeTax } from './tax'
-import { BillView, CreditNoteLineView, CreditNoteView, FinalizeBillDto, InvoiceView, PaymentHistoryEntry, PaymentHistoryView, PaymentMethodTotal, PrintJobView, RefundBillDto, RefundDueEntry } from './bills.dtos'
-import { LATE_CAPTURE_REFUND_DUE } from '../payments'
+import { BillView, CreditNoteLineView, CreditNoteView, FinalizeBillDto, InvoiceView, PaymentHistoryEntry, PaymentHistoryView, PaymentMethodTotal, PrintJobView, RefundBillDto, RefundDueDto, RefundDueEntry, RefundDueView } from './bills.dtos'
+import { LATE_CAPTURE_REFUND_DUE, LATE_CAPTURE_REFUNDED } from '../payments'
 import { PaymentIntentsService } from '../payments/intents.service'
 import type { Prisma } from '../../generated/prisma/client'
 
@@ -429,6 +429,10 @@ export class BillsService {
       throw new BadRequestException({ code: 'validation_failed', message: 'managerPin must be longer than or equal to 1 characters; managerPin must be a string' })
     }
     const managerPin = dto.managerPin
+    // #330: a refund is either items or a custom amount, never both.
+    if (dto.amountMinor !== undefined && dto.lines !== undefined) {
+      throw new BadRequestException({ code: 'validation_failed', message: 'Give either lines or amountMinor, not both' })
+    }
     const plane = this.plane()
     return plane.$transaction(async (tx) => {
       await setTenantContext(tx, staff.tenantId)
@@ -457,13 +461,13 @@ export class BillsService {
         priorGrossMinor += l.unitPriceMinor * BigInt(l.quantity)
       }
 
+      // #330: a custom-amount refund names no items - nothing below touches an order line or the kitchen.
       const targets =
-        dto.lines ??
-        orderLines
-          .map((l) => ({ orderLineId: l.id, quantity: l.quantity - (refundedSoFar.get(l.id) ?? 0) }))
-          .filter((t) => t.quantity > 0)
+        dto.amountMinor !== undefined
+          ? []
+          : (dto.lines ?? orderLines.map((l) => ({ orderLineId: l.id, quantity: l.quantity - (refundedSoFar.get(l.id) ?? 0) })).filter((t) => t.quantity > 0))
 
-      if (targets.length === 0) {
+      if (targets.length === 0 && dto.amountMinor === undefined) {
         throw new BadRequestException({ code: 'nothing_to_refund', message: 'There is nothing left to refund on this bill' })
       }
 
@@ -526,18 +530,53 @@ export class BillsService {
       // unit takes exactly the bill's tax, so the notes always add up to it.
       const billNetMinor = bill.subtotalMinor - (bill.discountMinor ?? 0n)
       const prorate = (cumGross: bigint, of: bigint) => (bill.subtotalMinor === 0n ? 0n : (cumGross * of) / bill.subtotalMinor)
-      const prior = await tx.creditNote.aggregate({ where: { originalBillId: billId }, _sum: { subtotalMinor: true, taxMinor: true } })
+      // #330: the item-based maths below runs over earlier item-based notes only (a custom-amount note
+      // has no lines, so no gross to count); every note counts toward the money left on the bill.
+      const [prior, all] = await Promise.all([
+        tx.creditNote.aggregate({ where: { originalBillId: billId, lines: { some: {} } }, _sum: { subtotalMinor: true, taxMinor: true }, _count: true }),
+        tx.creditNote.aggregate({ where: { originalBillId: billId }, _sum: { subtotalMinor: true, taxMinor: true }, _count: true }),
+      ])
       const cumGrossMinor = priorGrossMinor + grossMinor
       const maxZero = (n: bigint) => (n > 0n ? n : 0n)
-      const subtotalMinor = maxZero(prorate(cumGrossMinor, billNetMinor) - (prior._sum.subtotalMinor ?? 0n))
-      let cumTaxMinor = prorate(cumGrossMinor, bill.taxMinor)
-      if (bill.pricesIncludeTax) {
-        const cumNetMinor = (prior._sum.subtotalMinor ?? 0n) + subtotalMinor
-        const gstRatePercent = readStoredTaxBreakdown(bill.taxBreakdown).lines[0]?.ratePercent
+      const gstRatePercent = readStoredTaxBreakdown(bill.taxBreakdown).lines[0]?.ratePercent
+      // The bill's tax already owed back once `cumNetMinor` of tax-inclusive money has gone back in total.
+      const cumGstMinor = (cumNetMinor: bigint, whole: boolean) => {
         const gstMinor = computeTax({ country: 'AU', taxProfile: '', compositionScheme: false, gstRegistered: true, gstRatePercent, subtotalMinor: cumNetMinor }).taxMinor
-        cumTaxMinor = cumGrossMinor === bill.subtotalMinor || gstMinor > bill.taxMinor ? bill.taxMinor : gstMinor
+        return whole || gstMinor > bill.taxMinor ? bill.taxMinor : gstMinor
       }
-      const taxMinor = maxZero(cumTaxMinor - (prior._sum.taxMinor ?? 0n))
+      let subtotalMinor = maxZero(prorate(cumGrossMinor, billNetMinor) - (prior._sum.subtotalMinor ?? 0n))
+      let cumTaxMinor = prorate(cumGrossMinor, bill.taxMinor)
+      if (bill.pricesIncludeTax) cumTaxMinor = cumGstMinor((prior._sum.subtotalMinor ?? 0n) + subtotalMinor, cumGrossMinor === bill.subtotalMinor)
+      let taxMinor = maxZero(cumTaxMinor - (prior._sum.taxMinor ?? 0n))
+
+      // #330: a custom amount, and an item refund on a bill that already has a custom-amount note (or
+      // that would go past the money left), is split by money rather than by items: everything refunded
+      // so far plus this, its tax share of the bill's tax (IN: amount * tax / total; AU: the same GST
+      // rule as above), minus the tax earlier notes already took - so the notes' tax never adds up to
+      // more than the bill's. Same convention as above: AU subtotal includes its tax, IN's does not.
+      const moneyOf = (sub: bigint, tax: bigint) => (bill.pricesIncludeTax ? sub : sub + tax)
+      const billTotalMinor = moneyOf(billNetMinor, bill.taxMinor)
+      const priorMoneyMinor = moneyOf(all._sum.subtotalMinor ?? 0n, all._sum.taxMinor ?? 0n)
+      const leftMinor = billTotalMinor - priorMoneyMinor
+      let moneyMinor = dto.amountMinor !== undefined ? BigInt(dto.amountMinor) : moneyOf(subtotalMinor, taxMinor)
+      if (moneyMinor > leftMinor) {
+        if (dto.amountMinor !== undefined) {
+          throw new BadRequestException({ code: 'over_refund', message: `Cannot refund ${moneyMinor} - only ${maxZero(leftMinor)} is left on this bill` })
+        }
+        if (leftMinor <= 0n) throw new BadRequestException({ code: 'nothing_to_refund', message: 'There is nothing left to refund on this bill' })
+        moneyMinor = leftMinor
+      }
+      if (dto.amountMinor !== undefined || all._count > prior._count || moneyMinor !== moneyOf(subtotalMinor, taxMinor)) {
+        const cumMoneyMinor = priorMoneyMinor + moneyMinor
+        const cumTax = bill.pricesIncludeTax
+          ? cumGstMinor(cumMoneyMinor, cumMoneyMinor === billTotalMinor)
+          : billTotalMinor === 0n
+            ? 0n
+            : (cumMoneyMinor * bill.taxMinor) / billTotalMinor
+        const tax = maxZero(cumTax - (all._sum.taxMinor ?? 0n))
+        taxMinor = tax < moneyMinor ? tax : moneyMinor
+        subtotalMinor = bill.pricesIncludeTax ? moneyMinor : moneyMinor - taxMinor
+      }
 
       // restiq-backend#221: each line's amount is its share of that net
       // subtotal (gross-weighted, rounded down), the last line taking the
@@ -599,6 +638,74 @@ export class BillsService {
 
       await this.managerAuth.recordApproval(tx, approval, { actorId: staff.id, actorEmail: staff.name, occurredAt: new Date() })
 
+      return view
+    })
+  }
+
+  /**
+   * #329: POST payment-intents/:id/refund-due - gives a late-captured card payment (listPaymentsToday's
+   * refundsDue) back to the customer from the till. Same Refunds permission, manager PIN and reason as
+   * refund() above. Like refund(), the Stripe refund runs inside the transaction: if Stripe refuses, the
+   * row stays refund-due. Idempotent: the Stripe refund is keyed on our intent id, and a repeat on an
+   * already refunded intent answers the same body without refunding again.
+   */
+  async refundDue(staff: PosPrincipal, intentId: string, dto: RefundDueDto): Promise<RefundDueView> {
+    if (!dto.managerPin) {
+      if (!roleHasPermission(staff.role, 'refunds')) {
+        throw new ForbiddenException({ code: 'forbidden', message: 'Your role cannot do this' })
+      }
+      throw new BadRequestException({ code: 'validation_failed', message: 'managerPin must be longer than or equal to 1 characters; managerPin must be a string' })
+    }
+    const managerPin = dto.managerPin
+    const plane = this.plane()
+    return plane.$transaction(async (tx) => {
+      await setTenantContext(tx, staff.tenantId)
+      const intent = await tx.paymentIntent.findFirst({ where: { id: intentId, tenantId: staff.tenantId, outletId: staff.outletId } })
+      if (!intent) throw new NotFoundException({ code: 'not_found', message: 'No such payment intent' })
+      if (intent.failureReason !== LATE_CAPTURE_REFUND_DUE && intent.failureReason !== LATE_CAPTURE_REFUNDED) {
+        throw new ConflictException({ code: 'not_refund_due', message: 'This payment is not owed back to the customer' })
+      }
+      const view: RefundDueView = { id: intent.id, billId: intent.billId, amountMinor: Number(intent.amountMinor), refunded: true }
+
+      const approval = await this.managerAuth.authorize('refund', staff.tenantId, intent.outletId, managerPin, dto.reason, staff.id)
+      if (intent.failureReason === LATE_CAPTURE_REFUNDED) return view
+
+      if (intent.provider === 'stripe' && intent.providerRef) {
+        const stripeAccount = (await tx.tenantPaymentAccount.findUnique({ where: { tenantId: staff.tenantId } }))?.stripeAccountId
+        if (!stripeAccount) throw refundFailed('This restaurant has no card payment account to refund from')
+        try {
+          const stripe = this.stripe.client()
+          const pi = await stripe.paymentIntents.retrieve(intent.providerRef, { expand: ['latest_charge'] }, { stripeAccount })
+          const charge = typeof pi.latest_charge === 'object' ? pi.latest_charge : null
+          const remaining = pi.amount_received - (charge?.amount_refunded ?? 0)
+          // Nothing left at Stripe (e.g. refunded from the dashboard already): just record it.
+          if (remaining > 0) {
+            await stripe.refunds.create(
+              { payment_intent: pi.id, amount: remaining, ...((pi.application_fee_amount ?? 0) > 0 ? { refund_application_fee: true } : {}), metadata: { paymentIntentId: intent.id, reason: dto.reason.slice(0, 500) } },
+              { stripeAccount, idempotencyKey: `refund-due:${intent.id}` },
+            )
+          }
+        } catch (error) {
+          if (error instanceof Stripe.errors.StripeError) throw refundFailed(error.message)
+          throw error
+        }
+      }
+
+      // CAS: a concurrent call that got here first already marked and audited it.
+      const marked = await tx.paymentIntent.updateMany({ where: { id: intent.id, failureReason: LATE_CAPTURE_REFUND_DUE }, data: { failureReason: LATE_CAPTURE_REFUNDED } })
+      if (marked.count === 0) return view
+      await tx.auditEvent.create({
+        data: {
+          tenantId: staff.tenantId,
+          actorId: staff.id,
+          actorEmail: staff.name,
+          approverId: approval.approverId,
+          approverName: approval.approverName,
+          action: 'payment.late_capture_refunded',
+          reason: `Payment intent ${intent.id} (${intent.amountMinor} ${intent.currency}) on bill ${intent.billId} refunded to the customer: ${dto.reason}`,
+          occurredAt: new Date(),
+        },
+      })
       return view
     })
   }

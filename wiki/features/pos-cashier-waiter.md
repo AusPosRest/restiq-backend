@@ -1203,6 +1203,9 @@ rows retain the PIN approver's ID. See [refund authorization](../../docs/api/ref
     manager-PIN check runs only once a request is already known-valid, same
     cheapest-check-first ordering `manager-auth.service.ts` itself already
     uses for reason-before-PIN.
+  - Issue #330: `amountMinor` instead of `lines` refunds a custom (goodwill) amount - a credit note
+    with no lines; issue #329: `POST /pos/v1/payment-intents/:id/refund-due` refunds a `refundsDue[]`
+    payment. Both in [refunds](../../docs/api/refunds.md).
   - `GET /pos/v1/bills/:id` (unchanged) still reads the original Bill's own
     totals; a `CreditNote` is read separately by its own id/`originalBillId`
     (no new GET endpoint added this story - not required by SPEC or the

@@ -11,7 +11,7 @@ import { isUUID } from 'class-validator'
 import type Stripe from 'stripe'
 import type { Prisma } from '../../generated/prisma/client'
 import { isUniqueViolation, loadBill, lockBill, refreshOpenBillTotals, toBillView } from '../../pos/bills'
-import { ACTIVE_INTENT_STATUSES, confirmIntent, failIntent, INTENT_INCLUDE, LATE_CAPTURE_REFUND_DUE } from '../../pos/payments'
+import { ACTIVE_INTENT_STATUSES, confirmIntent, failIntent, INTENT_INCLUDE, LATE_CAPTURE_REFUND_DUE, LATE_CAPTURE_REFUNDED } from '../../pos/payments'
 import type { IntentRow } from '../../pos/payments'
 import { GuestPrincipal, RegionRegistryService, StripeService, uuidv7 } from '../../platform'
 import { setTenantContext } from '../tenant-context'
@@ -231,7 +231,8 @@ export class GuestCardPaymentsService {
     // Stripe took money for an attempt we had already closed (superseded, or cancelled by staff on
     // the POS): never a tender - flag it for a refund, the same as a late capture.
     if (row.status === 'failed' || row.status === 'cancelled') {
-      if (row.failureReason === LATE_CAPTURE_REFUND_DUE) return
+      // #329: a repeated Stripe event after staff refunded it must not put it back on the refunds-due list.
+      if (row.failureReason === LATE_CAPTURE_REFUND_DUE || row.failureReason === LATE_CAPTURE_REFUNDED) return
       await tx.paymentIntent.update({ where: { id: row.id }, data: { failureReason: LATE_CAPTURE_REFUND_DUE } })
       await tx.auditEvent.create({
         data: {

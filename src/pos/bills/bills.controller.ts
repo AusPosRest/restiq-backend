@@ -3,7 +3,7 @@ import type { Response } from 'express'
 import { AnyStaff, CurrentStaff, PosPrincipal, RequirePermission, roleHasPermission } from '../../platform'
 import { DeviceSourceDto } from '../devices/devices.dtos'
 import { BillsService } from './bills.service'
-import { BillView, CreditNoteView, FinalizeBillDto, InvoiceView, PaymentHistoryView, PrintJobView, RefundBillDto } from './bills.dtos'
+import { BillView, CreditNoteView, FinalizeBillDto, InvoiceView, PaymentHistoryView, PrintJobView, RefundBillDto, RefundDueDto, RefundDueView } from './bills.dtos'
 
 @Controller('pos/v1')
 export class PosBillsController {
@@ -58,6 +58,14 @@ export class PosBillsController {
   @HttpCode(201)
   refund(@CurrentStaff() staff: PosPrincipal, @Param('id') id: string, @Body() dto: RefundBillDto): Promise<CreditNoteView> {
     return this.bills.refund(staff, id, dto)
+  }
+
+  // #329: refund a late-captured card payment (the Payments screen's refundsDue) - same gate as a bill refund.
+  @Post('payment-intents/:id/refund-due')
+  @AnyStaff()
+  @HttpCode(200)
+  refundDue(@CurrentStaff() staff: PosPrincipal, @Param('id', ParseUUIDPipe) id: string, @Body() dto: RefundDueDto): Promise<RefundDueView> {
+    return this.bills.refundDue(staff, id, dto)
   }
 
   // Simulated printer spool (issue #127). Same owner-unrestricted auth as
