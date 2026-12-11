@@ -1060,3 +1060,4 @@ Refuse removals, quantity/modifier price reductions and manager voids with `409 
 ## 2026-10-12 — #234 follow-up: Allow edits after declined payments
 
 Filter the shared line guard to active intents and paid shares while retaining all tenders. Added declined-card reduction/removal regression coverage; pending and captured payment protections remain covered.
+- 2026-12-11 - restiq-backend #333: guest phone payment that settles a bill also stops any POS reader payment on it at Stripe; guest card start ignores reader intents.

@@ -378,38 +378,12 @@ export class PaymentIntentsService implements OnModuleInit, OnModuleDestroy {
     const failedHere = action?.type === 'process_payment_intent' && action.process_payment_intent?.payment_intent === pi.id && action.status === 'failed'
     if (!failedHere && intent.expiresAt > new Date()) return
     // Settled meanwhile? Then the cancel is refused and the capture is applied instead.
-    if (await this.cancelAtStripe(tenantId, intent, accountId, stripeReaderId)) return
+    if (await this.cards.cancelAtStripe(intent, accountId, stripeReaderId)) return
     await this.plane().$transaction(async (tx) => {
       await setTenantContext(tx, tenantId)
       if (failedHere) await failIntent(tx, intent.id, action?.failure_message ?? 'The card reader could not take the payment')
       else await tx.paymentIntent.updateMany({ where: { id: intent.id, status: { in: [...ACTIVE_INTENT_STATUSES] } }, data: { status: 'expired', failureReason: 'timed_out' } })
     })
-  }
-
-  /**
-   * Clears the reader and cancels the PaymentIntent. True when Stripe refused because the money already moved (then settled).
-   * #327: the reader is cleared only while it still holds this payment - it may since have been handed another.
-   */
-  private async cancelAtStripe(tenantId: string, intent: IntentBase, accountId: string, stripeReaderId: string | null): Promise<boolean> {
-    const stripe = this.stripe.client(modeOf(intent))
-    const opts = { stripeAccount: accountId }
-    if (!intent.providerRef) return false
-    // A deleted reader or a failed read never blocks cancelling the PaymentIntent.
-    const reader = stripeReaderId ? await stripe.terminal.readers.retrieve(stripeReaderId, {}, opts).catch(() => null) : null
-    const action = !reader || reader.deleted ? null : reader.action
-    if (stripeReaderId && action?.type === 'process_payment_intent' && action.process_payment_intent?.payment_intent === intent.providerRef) {
-      await stripe.terminal.readers.cancelAction(stripeReaderId, {}, opts).catch(() => undefined)
-    }
-    try {
-      await stripe.paymentIntents.cancel(intent.providerRef, {}, opts)
-      return false
-    } catch (error) {
-      const pi = await stripe.paymentIntents.retrieve(intent.providerRef, {}, opts)
-      if (pi.status === 'canceled') return false
-      if (pi.status !== 'succeeded') throw error
-      await this.cards.applyStripeIntent(pi, accountId)
-      return true
-    }
   }
 
   /** GET payment-intents/:id - the settle screen's poll; expires lazily. #286: a Stripe reader intent syncs from Stripe first (#327: stopped there once overdue). */
@@ -467,7 +441,7 @@ export class PaymentIntentsService implements OnModuleInit, OnModuleDestroy {
     })
     if (isStripeReaderIntent(current) && isIntentActive(current)) {
       const { accountId, stripeReaderId } = await this.readerContext(staff.tenantId, current)
-      if (accountId) await this.cancelAtStripe(staff.tenantId, current, accountId, stripeReaderId)
+      if (accountId) await this.cards.cancelAtStripe(current, accountId, stripeReaderId)
     }
     return plane.$transaction(async (tx) => {
       await setTenantContext(tx, staff.tenantId)

@@ -11,9 +11,9 @@
 import { ConflictException, Injectable, Logger, NotFoundException } from '@nestjs/common'
 import { isUUID } from 'class-validator'
 import type Stripe from 'stripe'
-import type { Prisma } from '../../generated/prisma/client'
+import type { PaymentIntent, Prisma } from '../../generated/prisma/client'
 import { isUniqueViolation, loadBill, lockBill, refreshOpenBillTotals, toBillView } from '../../pos/bills'
-import { ACTIVE_INTENT_STATUSES, confirmIntent, failIntent, INTENT_INCLUDE, LATE_CAPTURE_REFUND_DUE, LATE_CAPTURE_REFUNDED } from '../../pos/payments'
+import { ACTIVE_INTENT_STATUSES, confirmIntent, failIntent, INTENT_INCLUDE, LATE_CAPTURE_REFUND_DUE, LATE_CAPTURE_REFUNDED, LIVE_READER_INTENT } from '../../pos/payments'
 import type { IntentRow } from '../../pos/payments'
 import { accountFor, GuestPrincipal, modeOf, RegionRegistryService, StripeMode, StripeService, uuidv7 } from '../../platform'
 import { setTenantContext } from '../tenant-context'
@@ -181,12 +181,13 @@ export class GuestCardPaymentsService {
       if (await this.cancelAtStripe(row, accountId)) return 'applied'
     }
 
-    return this.plane().$transaction(async (tx) => {
+    let readersToStop: PaymentIntent[] = []
+    const result = await this.plane().$transaction(async (tx) => {
       await setTenantContext(tx, tenantId)
       const row = await this.matchingRow(tx, tenantId, intentId, pi, accountId, mode)
       if (!row) return 'ignored'
       if (pi.status === 'succeeded') {
-        await this.settle(tx, tenantId, row)
+        readersToStop = await this.settle(tx, tenantId, row)
         return 'applied'
       }
       if (failed) {
@@ -201,6 +202,27 @@ export class GuestCardPaymentsService {
       }
       return 'ignored'
     })
+    for (const reader of readersToStop) await this.stopReaderIntent(tenantId, reader)
+    return result
+  }
+
+  /**
+   * #333: a POS reader payment on a bill the guest just settled is stopped at Stripe, or the reader keeps
+   * asking for a card. Never throws - the row is already cancelled, so a later capture is flagged for a refund.
+   */
+  private async stopReaderIntent(tenantId: string, intent: PaymentIntent): Promise<void> {
+    try {
+      const readerId = (intent.clientPayload as { readerId?: string } | null)?.readerId
+      const { accountId, stripeReaderId } = await this.plane().$transaction(async (tx) => {
+        await setTenantContext(tx, tenantId)
+        const account = await tx.tenantPaymentAccount.findUnique({ where: { tenantId } })
+        const reader = readerId ? await tx.cardReader.findFirst({ where: { id: readerId, tenantId } }) : null
+        return { accountId: accountFor(account, modeOf(intent)).accountId, stripeReaderId: reader?.stripeReaderId ?? null }
+      })
+      if (accountId) await this.cancelAtStripe(intent, accountId, stripeReaderId)
+    } catch (error) {
+      this.logger.error(`Reader intent ${intent.id} on a settled bill not stopped at Stripe: ${error instanceof Error ? error.message : String(error)}`)
+    }
   }
 
   private async matchingRow(tx: Tx, tenantId: string, intentId: string, pi: Stripe.PaymentIntent, accountId: string, mode: StripeMode | undefined): Promise<IntentRow | null> {
@@ -221,11 +243,18 @@ export class GuestCardPaymentsService {
   /**
    * Cancels an attempt at Stripe. If Stripe refuses because the money already moved, that payment is
    * settled instead and true is returned (the caller's view of the bill is stale).
+   * A POS reader payment (#286) first has its reader cleared - only while the reader still holds this payment (#327).
    */
-  private async cancelAtStripe(row: IntentRow, accountId: string): Promise<boolean> {
+  async cancelAtStripe(row: Pick<PaymentIntent, 'providerRef' | 'livemode'>, accountId: string, stripeReaderId: string | null = null): Promise<boolean> {
     const stripe = this.stripe.client(modeOf(row))
     const opts = { stripeAccount: accountId }
     if (!row.providerRef) return false
+    // A deleted reader or a failed read never blocks cancelling the PaymentIntent.
+    const reader = stripeReaderId ? await stripe.terminal.readers.retrieve(stripeReaderId, {}, opts).catch(() => null) : null
+    const action = !reader || reader.deleted ? null : reader.action
+    if (stripeReaderId && action?.type === 'process_payment_intent' && action.process_payment_intent?.payment_intent === row.providerRef) {
+      await stripe.terminal.readers.cancelAction(stripeReaderId, {}, opts).catch(() => undefined)
+    }
     try {
       await stripe.paymentIntents.cancel(row.providerRef, {}, opts)
       return false
@@ -239,12 +268,13 @@ export class GuestCardPaymentsService {
   }
 
   /** Money moved: tender via confirmIntent, mark the share(s) paid, complete the bill when nothing is outstanding. */
-  private async settle(tx: Tx, tenantId: string, row: IntentRow): Promise<void> {
+  /** Returns the POS reader payments it cancelled on the bill, for the caller to stop at Stripe after commit (#333). */
+  private async settle(tx: Tx, tenantId: string, row: IntentRow): Promise<PaymentIntent[]> {
     // Stripe took money for an attempt we had already closed (superseded, or cancelled by staff on
     // the POS): never a tender - flag it for a refund, the same as a late capture.
     if (row.status === 'failed' || row.status === 'cancelled') {
       // #329: a repeated Stripe event after staff refunded it must not put it back on the refunds-due list.
-      if (row.failureReason === LATE_CAPTURE_REFUND_DUE || row.failureReason === LATE_CAPTURE_REFUNDED) return
+      if (row.failureReason === LATE_CAPTURE_REFUND_DUE || row.failureReason === LATE_CAPTURE_REFUNDED) return []
       await tx.paymentIntent.update({ where: { id: row.id }, data: { failureReason: LATE_CAPTURE_REFUND_DUE } })
       await tx.auditEvent.create({
         data: {
@@ -255,13 +285,13 @@ export class GuestCardPaymentsService {
           occurredAt: new Date(),
         },
       })
-      return
+      return []
     }
 
     // #286: a POS card-reader payment is one whole-bill tender like the simulated terminal - no shares to settle.
     if (row.rail === 'card_terminal') {
       await confirmIntent(tx, { tenantId, intentId: row.id })
-      return
+      return []
     }
 
     await lockBill(tx, row.billId)
@@ -281,23 +311,26 @@ export class GuestCardPaymentsService {
     }
 
     const intent = await confirmIntent(tx, { tenantId, intentId: row.id, refundDue })
-    if (!intent.tender || bill.status !== 'open') return
+    if (!intent.tender || bill.status !== 'open') return []
 
     const payload = row.clientPayload as { payerPhone?: string | null } | null
     await tx.billShare.updateMany({
       where: row.shareId ? { id: row.shareId, status: 'outstanding' } : { billId: bill.id, status: 'outstanding' },
       data: { status: 'paid', payerPhone: payload?.payerPhone ?? null, tenderId: intent.tender.id, paidAt: new Date() },
     })
-    if ((await tx.billShare.count({ where: { billId: bill.id, status: 'outstanding' } })) > 0) return
+    if ((await tx.billShare.count({ where: { billId: bill.id, status: 'outstanding' } })) > 0) return []
 
     // Every share is paid: any other attempt still open on this bill can only be a duplicate now
     // (and would block finalising). If one still captures, settle() flags it for a refund.
+    // #333: a POS reader one is also stopped at Stripe by the caller once this commits.
+    const readers = await tx.paymentIntent.findMany({ where: { billId: bill.id, id: { not: row.id }, status: { in: [...ACTIVE_INTENT_STATUSES] }, ...LIVE_READER_INTENT } })
     await tx.paymentIntent.updateMany({
       where: { billId: bill.id, id: { not: row.id }, status: { in: [...ACTIVE_INTENT_STATUSES] } },
       data: { status: 'cancelled', failureReason: 'bill_settled' },
     })
     const order = await tx.order.findUniqueOrThrow({ where: { id: bill.orderId } })
     await this.bills.completeBill(tx, tenantId, bill, order)
+    return readers
   }
 
   /** Validates and prices a start under the bill lock - the same checks as pay-all / payShare. */
@@ -337,7 +370,8 @@ export class GuestCardPaymentsService {
     const mode: StripeMode = cardPayments.stripeAccountId === account.testStripeAccountId ? 'test' : 'live'
     const tenant = await tx.tenant.findUniqueOrThrow({ where: { id: guest.tenantId }, select: { country: true } })
     const previous = await tx.paymentIntent.findFirst({
-      where: { billId, shareId, provider: 'stripe', status: { in: [...OPEN_STATUSES] } },
+      // #333: only earlier guest card attempts - never a cashier's reader payment on the same bill.
+      where: { billId, shareId, provider: 'stripe', rail: 'card_online', status: { in: [...OPEN_STATUSES] } },
       include: INTENT_INCLUDE,
       orderBy: { createdAt: 'desc' },
     })

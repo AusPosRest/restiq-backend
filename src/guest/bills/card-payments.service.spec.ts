@@ -44,7 +44,9 @@ function fakeTx(row: Row, opts: { shares?: (typeof SHARE)[]; outstandingAfter?: 
         return Promise.resolve({ count: 0 })
       }),
       update: vi.fn((args: { data: Partial<Row> }) => Promise.resolve(Object.assign(row, args.data))),
+      findMany: vi.fn((): Promise<unknown[]> => Promise.resolve([])),
     },
+    cardReader: { findFirst: vi.fn(() => Promise.resolve({ stripeReaderId: 'tmr_1' })) },
     tenantPaymentAccount: { findUnique: vi.fn(() => Promise.resolve({ stripeAccountId: 'acct_1' })) },
     bill: { findUniqueOrThrow: vi.fn(() => Promise.resolve({ status: state.billStatus })) },
     billShare: {
@@ -72,7 +74,10 @@ function setup(row: Row, opts?: Parameters<typeof fakeTx>[1]) {
   const plane = { $transaction: (fn: (t: unknown) => Promise<unknown>) => fn(tx) }
   const registry = { homeRegion: () => 'au', planeFor: () => plane } as unknown as RegionRegistryService
   const bills = { syncShares: vi.fn(), completeBill: vi.fn(), buildView: vi.fn() }
-  const stripeApi = { paymentIntents: { cancel: vi.fn(() => Promise.resolve({})), retrieve: vi.fn() } }
+  const stripeApi = {
+    paymentIntents: { cancel: vi.fn(() => Promise.resolve({})), retrieve: vi.fn() },
+    terminal: { readers: { retrieve: vi.fn((): Promise<unknown> => Promise.resolve({ action: null })), cancelAction: vi.fn(() => Promise.resolve({})) } },
+  }
   const stripe = { client: () => stripeApi } as unknown as StripeService
   const service = new GuestCardPaymentsService(registry, stripe, bills as unknown as GuestBillsService)
   return { tx, bills, stripeApi, service }
@@ -189,6 +194,19 @@ describe('card payment settlement (#284)', () => {
     expect(r.status).toBe('pending')
   })
 
+  it('#333: settling the bill also stops a POS reader payment on it at Stripe (reader cleared, PaymentIntent cancelled)', async () => {
+    const r = row({ shareId: null, amountMinor: 2000n })
+    await withTender(r)
+    const { tx, stripeApi, service } = setup(r, { outstandingAfter: 0 })
+    const reader = { ...row({ id: 'reader-intent', rail: 'card_terminal', providerRef: 'pi_reader', shareId: null, amountMinor: 2000n, clientPayload: { readerId: 'r-1' } }), livemode: true }
+    tx.paymentIntent.findMany.mockResolvedValueOnce([reader])
+    stripeApi.terminal.readers.retrieve.mockResolvedValueOnce({ action: { type: 'process_payment_intent', process_payment_intent: { payment_intent: 'pi_reader' } } })
+    await service.applyStripeIntent(pi({ amount: 2000 }), 'acct_1')
+    expect(tx.paymentIntent.updateMany).toHaveBeenCalledWith(expect.objectContaining({ data: { status: 'cancelled', failureReason: 'bill_settled' } }))
+    expect(stripeApi.terminal.readers.cancelAction).toHaveBeenCalledWith('tmr_1', {}, { stripeAccount: 'acct_1' })
+    expect(stripeApi.paymentIntents.cancel).toHaveBeenCalledWith('pi_reader', {}, { stripeAccount: 'acct_1' })
+  })
+
   it('canceled at Stripe -> cancelled', async () => {
     const r = row()
     const { service } = setup(r)
@@ -241,6 +259,48 @@ describe('cardPayments availability (#284)', () => {
     const kiosk: GuestPrincipal = { id: 'g-1', sessionId: 's-1', tenantId: TENANT, outletId: 'o-1', tableId: null, name: 'Kiosk' }
     await expect(service.start(kiosk, 'bill-1', {})).rejects.toMatchObject({ status: 409, response: { code: 'provider_unavailable' } })
     expect(create).not.toHaveBeenCalled()
+  })
+})
+
+describe('start (#333)', () => {
+  beforeEach(() => {
+    vi.stubEnv('STRIPE_PUBLISHABLE_KEY', 'pk_test_unit')
+    vi.stubEnv('STRIPE_SECRET_KEY', 'sk_test_unit')
+  })
+  afterEach(() => vi.unstubAllEnvs())
+
+  it('never reuses or cancels a POS reader payment on the bill - only earlier guest card attempts count', async () => {
+    const reader = { ...row({ id: 'reader-intent', rail: 'card_terminal', providerRef: 'pi_reader', shareId: null, amountMinor: 2000n }), livemode: true }
+    const tx = {
+      $executeRaw: vi.fn(),
+      tenant: { findUnique: () => Promise.resolve({ liveSince: new Date(0) }), findUniqueOrThrow: () => Promise.resolve({ country: 'AU' }) },
+      tenantPaymentAccount: {
+        findUnique: () => Promise.resolve({ stripeAccountId: 'acct_1', cardPaymentsActive: true, allowedMethods: [] }),
+        findUniqueOrThrow: () => Promise.resolve({ stripeAccountId: 'acct_1', feePercentBps: 0, feeFixedMinor: 0n }),
+      },
+      order: { findUnique: () => Promise.resolve({ id: 'order-1', tenantId: TENANT, sessionId: 's-1' }) },
+      tableSession: { findUnique: () => Promise.resolve({ id: 's-1', tenantId: TENANT, status: 'open', expiresAt: new Date(Date.now() + 60_000) }) },
+      billShare: { count: () => Promise.resolve(0) },
+      paymentIntent: {
+        // The bill's only open attempt is a cashier's reader payment.
+        findFirst: vi.fn((args: { where: { rail?: string } }) => Promise.resolve(args.where.rail === 'card_online' ? null : reader)),
+        create: vi.fn(),
+      },
+    }
+    const plane = { $transaction: (fn: (x: unknown) => Promise<unknown>) => fn(tx) }
+    const stripeApi = {
+      paymentIntents: { create: vi.fn(() => Promise.resolve({ id: 'pi_new', client_secret: 'secret_new' })), retrieve: vi.fn(), cancel: vi.fn() },
+      terminal: { readers: { retrieve: vi.fn(), cancelAction: vi.fn() } },
+    }
+    const service = new GuestCardPaymentsService(
+      { homeRegion: () => 'au', planeFor: () => plane } as unknown as RegionRegistryService,
+      { client: () => stripeApi } as unknown as StripeService,
+      { syncShares: vi.fn() } as unknown as GuestBillsService,
+    )
+    const guest: GuestPrincipal = { id: 'g-1', sessionId: 's-1', tenantId: TENANT, outletId: 'outlet-1', tableId: 'table-1', name: 'Guest' }
+    await expect(service.start(guest, 'bill-1', {})).resolves.toMatchObject({ clientSecret: 'secret_new' })
+    expect(stripeApi.paymentIntents.retrieve).not.toHaveBeenCalled()
+    expect(stripeApi.paymentIntents.cancel).not.toHaveBeenCalled()
   })
 })
 
