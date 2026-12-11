@@ -472,8 +472,9 @@ export class TenantDirectoryService {
 
   /**
    * #213: switch a tenant between Test and Live. Going Live stamps live_since (simulated payments and mail
-   * stop). Going back to Test is refused once the tenant has a bill finalised while Live: those are real
-   * sales, and Test mode would let simulated payments mix in with them and badge their invoices as test.
+   * stop). #336: going back to Test is allowed even after real sales (the owner's call while the platform is
+   * in testing). ponytail: a bill's test/real label is derived from live_since, so after a switch back its
+   * earlier real bills read as test sales; store the label on the bill if real tenants ever need this switch.
    */
   async setMode(operator: OpsPrincipal, id: string, mode: string, reason: string): Promise<{ tenant: { id: string; testMode: boolean; liveSince: string | null } }> {
     const wanted = parseChoice(mode, MODES, 'mode')
@@ -483,15 +484,6 @@ export class TenantDirectoryService {
       const current = await tx.tenant.findUniqueOrThrow({ where: { id }, select: { liveSince: true } })
       if (isTestMode(current) === (wanted === 'test')) {
         throw new ConflictException({ code: 'conflict', message: `This tenant is already in ${wanted === 'test' ? 'Test' : 'Live'} mode` })
-      }
-      if (wanted === 'test') {
-        const liveSale = await tx.bill.findFirst({ where: { tenantId: id, finalizedAt: { gte: current.liveSince! } }, select: { id: true } })
-        if (liveSale) {
-          throw new ConflictException({
-            code: 'tenant_has_live_sales',
-            message: 'This tenant has real sales since it went Live, so it cannot go back to Test mode',
-          })
-        }
       }
       return tx.tenant.update({ where: { id }, data: { liveSince: wanted === 'test' ? null : new Date() }, select: { id: true, liveSince: true } })
     })
