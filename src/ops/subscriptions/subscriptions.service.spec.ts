@@ -253,7 +253,7 @@ describe('billing contract (#290)', () => {
     await h.service.billingLink(TENANT_ID)
     const params = h.sessionsCreate.mock.calls[0][0]
     expect(params.line_items).toEqual([
-      { quantity: 1, price_data: { currency: 'aud', unit_amount: 4900, recurring: { interval: 'month' }, product_data: { name: 'Restiq standard plan (monthly)' } } },
+      { quantity: 1, price_data: { currency: 'aud', unit_amount: 4900, recurring: { interval: 'month' }, product_data: { name: 'NiftyPOS standard plan (monthly)' } } },
     ])
     expect(params.metadata).toEqual({ tenantId: TENANT_ID })
   })

@@ -276,7 +276,7 @@ export class SubscriptionsService {
     const recurring = items.filter((item) => item.kind === 'recurring')
     const lines = recurring.length
       ? recurring.map((item) => ({ key: item.id, name: item.description, unitAmount: Number(item.unitAmountMinor), quantity: item.quantity }))
-      : [{ key: `plan-${tenant.plan}`, name: `Restiq ${tenant.plan} plan (${tenant.billingPeriod})`, unitAmount: Number(planAmount(tenant, price)), quantity: 1 }]
+      : [{ key: `plan-${tenant.plan}`, name: `NiftyPOS ${tenant.plan} plan (${tenant.billingPeriod})`, unitAmount: Number(planAmount(tenant, price)), quantity: 1 }]
     const newItems: Stripe.SubscriptionUpdateParams.Item[] = []
     for (const line of lines) {
       const product = await stripe.products.create(
@@ -351,7 +351,7 @@ export class SubscriptionsService {
       if (amount == null) {
         throw new ConflictException({ code: 'price_not_set', message: `No monthly price is set for the ${tenant.country} ${tenant.plan} plan` })
       }
-      lineItems = [{ quantity: 1, price_data: { currency, unit_amount: Number(amount), recurring, product_data: { name: `Restiq ${tenant.plan} plan (${tenant.billingPeriod})` } } }]
+      lineItems = [{ quantity: 1, price_data: { currency, unit_amount: Number(amount), recurring, product_data: { name: `NiftyPOS ${tenant.plan} plan (${tenant.billingPeriod})` } } }]
     }
     const customerId =
       sub.stripeCustomerId ??

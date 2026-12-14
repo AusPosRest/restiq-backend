@@ -52,7 +52,7 @@ export class DeviceSyncGuard implements CanActivate {
     if (Math.abs(Date.now() - Number(timestamp)) > SIGNATURE_SKEW_MS) {
       throw new UnauthorizedException({
         code: 'clock_skew',
-        message: "This device's clock is too far from RESTIQ's time. Set the correct time and try again.",
+        message: "This device's clock is too far from NiftyPOS's time. Set the correct time and try again.",
         serverTime: new Date().toISOString(),
       })
     }

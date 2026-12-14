@@ -1,6 +1,6 @@
 # restiq-backend
 
-The Restiq API. NestJS 11 + Prisma 7 + TypeScript, on Fly.io in Sydney, with
+The NiftyPOS API. NestJS 11 + Prisma 7 + TypeScript, on Fly.io in Sydney, with
 Neon Postgres. A modular monolith: one Nest module per bounded context, cross-
 module imports only through each module's `index.ts` barrel (lint-enforced).
 

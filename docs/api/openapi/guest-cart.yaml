@@ -1,6 +1,6 @@
 openapi: 3.1.0
 info:
-  title: Restiq guest cart contract
+  title: NiftyPOS guest cart contract
   version: 0.1.0
 security:
   - guestBearer: []

@@ -273,7 +273,7 @@ built here, story by story.
   Menu Engineering, Operations, Inventory, and Labour reports, and can pick
   an accounting tool to export summarised journals to.
 - **No real transactional reports yet - this is a deliberate decision, not
-  an oversight.** Same reality as CAP-8's dashboard: RESTIQ's POS Core Loop
+  an oversight.** Same reality as CAP-8's dashboard: NiftyPOS's POS Core Loop
   (the surface that would generate `Order`/`Bill`/`Payment` rows) hasn't
   been built, and no `Document`/`Z-report` immutable model exists either,
   despite the SPEC's success criterion referencing one. Sales, Financial
