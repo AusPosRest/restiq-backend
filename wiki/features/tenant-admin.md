@@ -208,6 +208,12 @@ built here, story by story.
   current at all. Wire real aggregation in when the POS Core Loop ships an
   Order/Bill/Payment model; the shape (`hasData`, `message`) is designed
   to flip to real values without a breaking change.
+- **Update (issue #152): `sales` is live.** Each outlet's `sales` is net
+  sales since its local midnight (`analytics.ts#zonedDayStart`): finalised
+  bill totals less credit notes issued today, computed by the same
+  `loadBillFacts`/`loadCreditNoteFacts` + `netSalesMinor` the Sales Summary
+  report uses, so the two never disagree. `margin`, `labourCost` and `waste`
+  stay `hasData: false` (no item cost, pay rate or waste data yet).
 - **Built** (`src/admin/dashboard/`): `GET /admin/v1/dashboard` ->
   `{ asOf, tenant: { outletCount, staffCount, menuItemCount, deviceCount,
   status, goLiveAt }, outlets: [{ outletId, outletName, deviceCount,
@@ -267,6 +273,40 @@ built here, story by story.
   Order/Bill/Payment/Document model; the catalogue shape (`hasData`,
   `message`, `exportFormats`) is designed to flip to real values without a
   breaking change.
+- **Update (issue #152): the analytics reports are live.** The POS Core Loop
+  shipped, so Sales Summary, GST/BAS, a new End-of-day (Z) Report, Menu
+  Engineering and Operations Summary are `hasData: true` with a CSV export.
+  Only Inventory ("Needs stock tracking") and Labour Cost ("Needs staff pay
+  rates") stay pending.
+  - `GET /admin/v1/reports/{sales-summary|gst-bas|z-report|menu-engineering|operations-summary}`
+    plus `.../export?format=csv`, all taking `ReportRangeDto`: a required
+    `outletId` (its timezone buckets the series; another tenant's outlet
+    404s) and `from`/`to`, which must be ascending and at most 366 days apart (400).
+  - `analytics.service.ts` loads rows; `analytics.ts` is the pure maths
+    (unit-tested in `analytics.spec.ts`). `computeTotalMinor` and
+    `readTaxBreakdownLines` moved there from `reports.service.ts`, so Payments
+    and the analytics reports share one total rule.
+  - Money rules: bill totals are `pricesIncludeTax`-aware; refunds are
+    credit notes dated by their own `createdAt` (the period they were
+    issued), not the original bill's.
+  - **Sales Summary:** gross (bill totals incl. tax, after discount),
+    discounts, tax, refunds, net, average bill, tender mix, POS vs QR, and a
+    series (hourly for one local day, else daily).
+  - **GST/BAS:** tax by `tax_breakdown` label/rate (un-itemised older bills
+    show as "Tax (not itemised)"), taxable value, refund tax, net tax; AU
+    adds BAS G1 and 1A, net of refunds.
+  - **Z report:** shifts opened in the range, with float, expected, counted,
+    over/short and cash movements. Takings are the bills finalised between
+    open and close (or now) - bills have no `shiftId`, so overlapping shifts
+    would double-count (ponytail note in code).
+  - **Menu Engineering:** per-item units and revenue (unit + modifier
+    prices, per unit, times quantity), mix, and Kasavana-Smith popularity
+    (>= 70% of an even share). Volume only - no item cost for the margin axis.
+  - **Operations:** kitchen ticket fired->bumped average and p90 per station,
+    recalls, table time (order opened -> bill finalised), discounts,
+    refunds, paid-outs and bank drops.
+  - e2e: `test/reports-analytics.e2e-spec.ts` seeds through the real POS
+    endpoints (shift and cash movements inserted directly).
 - **Three report types ARE real today**, backed by tables that already exist
   and are already live-written by other capabilities:
   - **Menu Catalogue** (`hasData: true`) - CAP-4's `menu_categories` /

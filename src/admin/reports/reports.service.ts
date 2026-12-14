@@ -1,11 +1,11 @@
-// CAP-9 reports catalogue. RESTIQ's POS Core Loop has since shipped
+// CAP-9 reports catalogue. RESTIQ's POS Core Loop has shipped
 // Order/Bill/Tender/CreditNote (pos/CAP-7, qr-self-order/CAP-5) - issue #104
-// adds the first report built on it, Payments History. GST/BAS, Menu
-// Engineering (by volume), Operations, Inventory, and Labour-cost still
-// depend on data no capability writes yet (a per-item cost/margin model, a
-// tax-registration-aware GST split, shift/labour rostering), so those stay
-// honestly hasData:false with an explanatory message and no export formats -
-// same "never present a fabricated number as current" posture as CAP-8's
+// added Payments History on it, and issue #152 the analytics reports (Sales
+// Summary, GST/BAS, Z report, Menu Engineering, Operations - see
+// analytics.service.ts). Inventory and Labour Cost still depend on data
+// nothing writes yet (stock levels, staff pay rates), so those stay honestly
+// hasData:false with an explanatory message and no export formats - same
+// "never present a fabricated number as current" posture as CAP-8's
 // dashboard (dashboard.service.ts).
 //
 // Three report types CAN be built from real data that already exists: a
@@ -20,10 +20,10 @@
 import { BadRequestException, Injectable, NotFoundException } from '@nestjs/common'
 import type { Prisma } from '../../generated/prisma/client'
 import { AdminPrincipal, RegionRegistryService } from '../../platform'
-import type { TaxBreakdownLineView } from '../../pos/bills'
 import { setTenantContext } from '../menu/tenant-context'
 import { resolveCurrentPrice } from '../menu/pricing'
 import { pinStatus } from '../staff/staff.service'
+import { computeTotalMinor, readTaxBreakdownLines } from './analytics'
 import { toCsv } from './csv'
 import {
   ExportDestinationView,
@@ -36,21 +36,19 @@ import {
   ReportCatalogueEntry,
 } from './reports.dtos'
 
-const PENDING_ON_POS_MESSAGE = 'Available once POS Core Loop is live'
-
-// One entry per named report type from the SPEC/PRD (CAP-9). The two with
-// hasData:true are backed by real tenant tables today; the rest depend on
-// transactional order/bill data that doesn't exist yet.
+// One entry per named report type from the SPEC/PRD (CAP-9), plus the
+// Z report (#152). Only Inventory and Labour Cost lack the data to be real.
 const REPORT_CATALOGUE: ReportCatalogueEntry[] = [
-  { key: 'sales-summary', name: 'Sales Summary', category: 'sales', hasData: false, message: PENDING_ON_POS_MESSAGE, exportFormats: [] },
-  { key: 'gst-bas', name: 'GST/BAS Report', category: 'financial', hasData: false, message: PENDING_ON_POS_MESSAGE, exportFormats: [] },
+  { key: 'sales-summary', name: 'Sales Summary', category: 'sales', hasData: true, message: 'Net sales, average bill, payment mix and busiest hours', exportFormats: ['csv'] },
+  { key: 'gst-bas', name: 'GST/BAS Report', category: 'financial', hasData: true, message: 'Tax collected by rate, less refunds, ready for your return', exportFormats: ['csv'] },
+  { key: 'z-report', name: 'End-of-day (Z) Report', category: 'financial', hasData: true, message: "Each shift's float, cash count, over/short and takings", exportFormats: ['csv'] },
   { key: 'payments', name: 'Payments History', category: 'sales', hasData: true, message: 'Finalised bills, tenders, and credit notes from your live POS', exportFormats: ['csv'] },
   { key: 'menu-catalogue', name: 'Menu Catalogue', category: 'menu', hasData: true, message: 'Current categories, items, and prices from your live menu', exportFormats: ['csv'] },
-  { key: 'menu-engineering', name: 'Menu Engineering', category: 'menu', hasData: false, message: PENDING_ON_POS_MESSAGE, exportFormats: [] },
-  { key: 'operations-summary', name: 'Operations Summary', category: 'operations', hasData: false, message: PENDING_ON_POS_MESSAGE, exportFormats: [] },
-  { key: 'inventory-summary', name: 'Inventory Summary', category: 'inventory', hasData: false, message: PENDING_ON_POS_MESSAGE, exportFormats: [] },
+  { key: 'menu-engineering', name: 'Menu Engineering', category: 'menu', hasData: true, message: 'What sells: units, revenue and share of sales by item', exportFormats: ['csv'] },
+  { key: 'operations-summary', name: 'Operations Summary', category: 'operations', hasData: true, message: 'Kitchen ticket times, table times, discounts, refunds and cash movements', exportFormats: ['csv'] },
+  { key: 'inventory-summary', name: 'Inventory Summary', category: 'inventory', hasData: false, message: "Needs stock tracking, which Restiq doesn't record yet", exportFormats: [] },
   { key: 'staff-roster', name: 'Staff Roster', category: 'labour', hasData: true, message: 'Current staff and their assigned roles', exportFormats: ['csv'] },
-  { key: 'labour-cost', name: 'Labour Cost', category: 'labour', hasData: false, message: PENDING_ON_POS_MESSAGE, exportFormats: [] },
+  { key: 'labour-cost', name: 'Labour Cost', category: 'labour', hasData: false, message: "Needs staff pay rates, which Restiq doesn't record yet", exportFormats: [] },
 ]
 
 const EXPORT_DESTINATIONS: ExportDestinationView[] = [
@@ -139,25 +137,6 @@ const PAYMENTS_INCLUDE = {
   creditNotes: { orderBy: { createdAt: 'asc' as const } },
 } satisfies Prisma.BillInclude
 type BillWithPaymentsInclude = Prisma.BillGetPayload<{ include: typeof PAYMENTS_INCLUDE }>
-
-// Issue #103: the same pricesIncludeTax-aware total bill-core.ts's (private)
-// computeTotalMinor derives - AU's subtotalMinor is already tax-inclusive
-// (adding taxMinor again would double-charge GST), IN's is not. Duplicated
-// here rather than exported/shared, same posture as bills.service.ts's own
-// toCreditNoteView, which re-derives the sibling credit-note formula below
-// rather than importing it.
-function computeTotalMinor(subtotalMinor: bigint, taxMinor: bigint, discountMinor: bigint, pricesIncludeTax: boolean): bigint {
-  return pricesIncludeTax ? subtotalMinor - discountMinor : subtotalMinor + taxMinor - discountMinor
-}
-
-// The tax_breakdown JSONB column's on-disk shape is { lines, notes } (see
-// bill-core.ts's StoredTaxBreakdown) - this report only ever surfaces the
-// lines. [] for a bill that predates the column, same "never null" posture
-// PaymentRow.taxBreakdown documents.
-function readTaxBreakdownLines(taxBreakdown: Prisma.JsonValue | null): TaxBreakdownLineView[] {
-  const stored = taxBreakdown as { lines?: TaxBreakdownLineView[] } | null
-  return stored?.lines ?? []
-}
 
 function toCreditNoteRow(note: BillWithPaymentsInclude['creditNotes'][number], pricesIncludeTax: boolean): PaymentCreditNoteRow {
   // CreditNote has no single amountMinor column, and pricesIncludeTax comes

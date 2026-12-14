@@ -19,14 +19,21 @@
 // data model doesn't back. deviceCount is genuinely outlet-scoped
 // (devices.outlet_id) and is reported both per outlet and summed in the
 // rollup.
+//
+// Issue #152: sales is now live - net sales since the outlet's local
+// midnight, from the same bills/credit-note loaders and netSalesMinor the
+// Sales Summary report uses, so the two never disagree. Margin, labour and
+// waste still need cost, pay-rate and waste data nothing records yet.
 import { Injectable, NotFoundException } from '@nestjs/common'
 import { AdminPrincipal, RegionRegistryService } from '../../platform'
 import { setTenantContext } from '../menu/tenant-context'
+import { currencyForCountry, netSalesMinor, zonedDayStart } from '../reports/analytics'
+import { loadBillFacts, loadCreditNoteFacts } from '../reports/analytics.service'
 
 export interface DashboardMetric {
   amountMinor: number
   currency: string
-  hasData: false
+  hasData: boolean
   message: string
 }
 
@@ -56,11 +63,8 @@ export interface DashboardView {
 }
 
 const NO_DATA_MESSAGE = 'No sales data yet - connect POS to see live figures'
+const SALES_TODAY_MESSAGE = 'Net sales today, after refunds'
 const GO_LIVE_ACTION = 'tenant.went_live'
-
-function currencyForCountry(country: string): string {
-  return country === 'IN' ? 'INR' : 'AUD'
-}
 
 function noDataMetric(currency: string): DashboardMetric {
   return { amountMinor: 0, currency, hasData: false, message: NO_DATA_MESSAGE }
@@ -98,11 +102,23 @@ export class DashboardService {
       const deviceCountByOutlet = new Map(devicesByOutlet.map((row) => [row.outletId as string, row._count._all]))
       const totalDeviceCount = devicesByOutlet.reduce((sum, row) => sum + row._count._all, 0)
 
-      const outletViews: OutletDashboardView[] = outlets.map((outlet) => ({
+      const now = new Date()
+      const salesToday = await Promise.all(
+        outlets.map(async (outlet) => {
+          const since = zonedDayStart(now, outlet.timezone)
+          const [bills, creditNotes] = await Promise.all([
+            loadBillFacts(tx, owner.tenantId, outlet.id, since, now),
+            loadCreditNoteFacts(tx, owner.tenantId, outlet.id, since, now),
+          ])
+          return netSalesMinor(bills, creditNotes)
+        }),
+      )
+
+      const outletViews: OutletDashboardView[] = outlets.map((outlet, index) => ({
         outletId: outlet.id,
         outletName: outlet.name,
         deviceCount: deviceCountByOutlet.get(outlet.id) ?? 0,
-        sales: noDataMetric(currency),
+        sales: { amountMinor: salesToday[index] ?? 0, currency, hasData: true, message: SALES_TODAY_MESSAGE },
         margin: noDataMetric(currency),
         labourCost: noDataMetric(currency),
         waste: noDataMetric(currency),

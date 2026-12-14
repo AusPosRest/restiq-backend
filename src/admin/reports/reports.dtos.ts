@@ -15,6 +15,24 @@ export interface ReportCatalogueEntry {
   exportFormats: string[]
 }
 
+// Issue #152: the analytics reports (Sales Summary, GST/BAS, Z report, Menu
+// Engineering, Operations). Always one outlet - its timezone buckets the
+// series - over an explicit range; the service also caps the span at 366
+// days. `format` is only read by the /export routes.
+export class ReportRangeDto {
+  @IsUUID()
+  outletId!: string
+
+  @IsISO8601()
+  from!: string
+
+  @IsISO8601()
+  to!: string
+
+  @IsOptional() @IsString()
+  format?: string
+}
+
 export type ExportDestinationStatus = 'not_connected'
 
 export interface ExportDestinationView {

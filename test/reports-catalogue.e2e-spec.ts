@@ -1,8 +1,9 @@
 // tenant-admin/CAP-9 success criteria, end to end: the reports catalogue
-// never fabricates data for report types that depend on the (unbuilt) POS
-// Core Loop - every Sales/Financial/Menu-Engineering/Operations/Inventory/
-// Labour-cost entry is honestly hasData:false with an explanatory message
-// and no export formats. Menu Catalogue and Staff Roster ARE backed by real
+// never fabricates data - Inventory and Labour Cost, which need stock and
+// pay-rate data nothing records yet, are honestly hasData:false with an
+// explanatory message and no export formats, while the analytics reports
+// (issue #152, see reports-analytics.e2e-spec.ts) are live with a CSV
+// export. Menu Catalogue and Staff Roster ARE backed by real
 // tenant tables and export a real CSV matching the seeded rows, scoped to
 // the caller's own tenant. The accounting export destination list is static
 // and every destination is honestly "not_connected" - no OAuth/API
@@ -172,13 +173,13 @@ describe('/admin/v1/reports (e2e)', () => {
   }
 
   describe('catalogue', () => {
-    it('honestly reports hasData:false with no export formats for every report type that depends on the POS Core Loop', async () => {
+    it('honestly reports hasData:false with no export formats for the reports that need data nothing records yet', async () => {
       const { token } = await createOwner(prisma)
       const res = await authed(request(httpServer).get('/admin/v1/reports'), token)
       expect(res.status).toBe(200)
       const body = res.body as ReportCatalogueEntry[]
 
-      const pendingKeys = ['sales-summary', 'gst-bas', 'menu-engineering', 'operations-summary', 'inventory-summary', 'labour-cost']
+      const pendingKeys = ['inventory-summary', 'labour-cost']
       for (const key of pendingKeys) {
         const entry = body.find((e) => e.key === key)
         expect(entry, `expected a catalogue entry for ${key}`).toBeDefined()
@@ -192,10 +193,16 @@ describe('/admin/v1/reports (e2e)', () => {
       expect(categories).toEqual(new Set(['sales', 'financial', 'menu', 'operations', 'inventory', 'labour']))
     })
 
-    it('honestly reports hasData:true with a csv export for the two reports backed by real tables', async () => {
+    it('honestly reports hasData:true with a csv export for every report backed by real tables', async () => {
       const { token } = await createOwner(prisma)
       const res = await authed(request(httpServer).get('/admin/v1/reports'), token)
       const body = res.body as ReportCatalogueEntry[]
+
+      for (const key of ['sales-summary', 'gst-bas', 'z-report', 'payments', 'menu-engineering', 'operations-summary']) {
+        const entry = body.find((e) => e.key === key)
+        expect(entry?.hasData, key).toBe(true)
+        expect(entry?.exportFormats, key).toEqual(['csv'])
+      }
 
       const menuCatalogue = body.find((e) => e.key === 'menu-catalogue')
       expect(menuCatalogue?.hasData).toBe(true)

@@ -1,9 +1,9 @@
 // tenant-admin/CAP-8 success criteria, end to end: an owner's dashboard
 // reflects real counts (outlets, active devices per outlet, tenant-wide
 // staff headcount, tenant-wide menu item count) rather than fabricated
-// figures; sales/margin/labour/waste are honestly reported as hasData:false
-// zeros (no Order/Bill/Payment model exists yet - RESTIQ's POS Core Loop
-// hasn't been built), never silently faked or omitted; `asOf` is a real,
+// figures; sales is live (issue #152) while margin/labour/waste are honestly
+// reported as hasData:false zeros (no cost, pay-rate or waste data exists
+// yet), never silently faked or omitted; `asOf` is a real,
 // current timestamp; and every figure is scoped to the caller's own tenant.
 import { INestApplication } from '@nestjs/common'
 import { Test } from '@nestjs/testing'
@@ -235,7 +235,7 @@ describe('/admin/v1/dashboard (e2e)', () => {
     expect(byId.get(outletB)?.outletName).toBe('Koramangala')
   })
 
-  it('honestly reports sales/margin/labour/waste as hasData:false zeros for every outlet, in the tenant currency', async () => {
+  it('reports live sales (zero with no bills yet) and honestly reports margin/labour/waste as hasData:false zeros, in the tenant currency', async () => {
     const { tenantId, token } = await createOwner(prisma)
     await createOutlet(prisma, tenantId, 'Whitefield')
 
@@ -243,7 +243,10 @@ describe('/admin/v1/dashboard (e2e)', () => {
     const body = res.body as DashboardBody
     expect(body.outlets).toHaveLength(1)
 
-    for (const metric of [body.outlets[0].sales, body.outlets[0].margin, body.outlets[0].labourCost, body.outlets[0].waste]) {
+    // Issue #152: sales is real - net sales today; reports-analytics.e2e-spec.ts covers a non-zero figure.
+    expect(body.outlets[0].sales).toMatchObject({ hasData: true, amountMinor: 0, currency: 'INR' })
+
+    for (const metric of [body.outlets[0].margin, body.outlets[0].labourCost, body.outlets[0].waste]) {
       expect(metric.hasData).toBe(false)
       expect(metric.amountMinor).toBe(0)
       expect(metric.currency).toBe('INR')
