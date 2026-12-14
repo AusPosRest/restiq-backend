@@ -56,7 +56,7 @@ export class MailService {
       body: JSON.stringify({
         Messages: [
           {
-            From: { Email: from, Name: process.env.MAIL_FROM_NAME ?? 'RESTIQ' },
+            From: { Email: from, Name: process.env.MAIL_FROM_NAME ?? 'NiftyPOS' },
             To: [{ Email: message.to }],
             Subject: message.subject,
             TextPart: message.text,

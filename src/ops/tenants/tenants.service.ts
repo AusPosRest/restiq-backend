@@ -15,9 +15,9 @@ export function ownerInviteEmail(to: string, firstName: string, restaurant: stri
   const days = OWNER_INVITE_TTL_HOURS / 24
   return {
     to,
-    subject: `Set up ${restaurant} on RESTIQ`,
-    text: `Hi ${firstName},\n\n${restaurant} is ready on RESTIQ. Open this link within ${days} days to choose your password and sign in to the owner console:\n${link}\n\nIf you weren't expecting this, ignore this email.`,
-    html: `<p>Hi ${escapeHtml(firstName)},</p><p>${escapeHtml(restaurant)} is ready on RESTIQ.</p><p><a href="${link}">Set up your owner account</a> (the link works for ${days} days).</p><p>If you weren't expecting this, ignore this email.</p>`,
+    subject: `Set up ${restaurant} on NiftyPOS`,
+    text: `Hi ${firstName},\n\n${restaurant} is ready on NiftyPOS. Open this link within ${days} days to choose your password and sign in to the owner console:\n${link}\n\nIf you weren't expecting this, ignore this email.`,
+    html: `<p>Hi ${escapeHtml(firstName)},</p><p>${escapeHtml(restaurant)} is ready on NiftyPOS.</p><p><a href="${link}">Set up your owner account</a> (the link works for ${days} days).</p><p>If you weren't expecting this, ignore this email.</p>`,
   }
 }
 

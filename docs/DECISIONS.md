@@ -1,5 +1,14 @@
 # Architecture decisions
 
+## 2026-12-14 - Rebrand to NiftyPOS (visible text only; identifiers stay) - #342
+
+**Decision:** the product is called NiftyPOS (niftypos.com.au). Only text people can see changes: emails, mail sender default, Stripe product/invoice names, alert and error messages, OpenAPI title, README prose. Identifiers keep the old name: `RESTIQ_*` env vars, `X-Restiq-*` headers, Stripe idempotency-key prefixes (`restiq-...`), the `/health` service name, DB roles, repo, package and Fly app names, file names.
+
+**Why:**
+- Renaming an identifier breaks other systems at deploy time (the proxy and web send the headers, Stripe dedupes on the key prefix, Fly and secrets are addressed by name) and nobody sees it.
+- A key prefix change mid-flight could let a retried Stripe call run twice.
+- Known ceiling: Stripe products already created keep the old `Restiq ... plan` name; new ones read NiftyPOS.
+
 ## 2026-12-10 - Test-mode restaurants run on Stripe's sandbox - #331
 
 **Decision:** with a sandbox key on the server (`STRIPE_TEST_SECRET_KEY`), a restaurant in Test mode uses Stripe's sandbox - a second connected account, Terminal Locations and readers - instead of the built-in fake terminal. Anything new takes the tenant's current mode (`stripeModeFor`); anything already made (a payment intent, a reader) keeps its row's `livemode`. Switching to Live deletes nothing.

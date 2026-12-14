@@ -226,7 +226,7 @@ export class ReaderOrdersService {
       const metadata = { tenantId, readerOrderId: orderId }
       // pending_invoice_items_behavior exclude: never sweep the subscription's own pending items into this charge.
       const invoice = await stripe.invoices.create(
-        { customer: plan.customerId, currency: currency.toLowerCase(), collection_method: 'charge_automatically', default_payment_method: paymentMethod, auto_advance: false, pending_invoice_items_behavior: 'exclude', description: 'Restiq card readers', metadata },
+        { customer: plan.customerId, currency: currency.toLowerCase(), collection_method: 'charge_automatically', default_payment_method: paymentMethod, auto_advance: false, pending_invoice_items_behavior: 'exclude', description: 'NiftyPOS card readers', metadata },
         { idempotencyKey: `${key}-invoice` },
       )
       outcome.invoiceId = invoice.id

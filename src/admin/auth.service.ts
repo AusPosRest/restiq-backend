@@ -67,9 +67,9 @@ function resetRequestRules(email: string, ip: string): AttemptRule[] {
 
 function resetEmail(link: string): { subject: string; text: string; html: string } {
   return {
-    subject: 'Reset your RESTIQ password',
-    text: `Someone asked to reset the password for your RESTIQ owner account.\n\nOpen this link within one hour to choose a new password:\n${link}\n\nIf this was not you, ignore this email - your password stays as it is.`,
-    html: `<p>Someone asked to reset the password for your RESTIQ owner account.</p><p><a href="${link}">Choose a new password</a> (the link works for one hour).</p><p>If this was not you, ignore this email - your password stays as it is.</p>`,
+    subject: 'Reset your NiftyPOS password',
+    text: `Someone asked to reset the password for your NiftyPOS owner account.\n\nOpen this link within one hour to choose a new password:\n${link}\n\nIf this was not you, ignore this email - your password stays as it is.`,
+    html: `<p>Someone asked to reset the password for your NiftyPOS owner account.</p><p><a href="${link}">Choose a new password</a> (the link works for one hour).</p><p>If this was not you, ignore this email - your password stays as it is.</p>`,
   }
 }
 

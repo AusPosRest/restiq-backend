@@ -46,7 +46,7 @@ export class WebhookAlertChannel implements AlertChannel {
         // `text` is what Slack/Teams incoming webhooks render; `alert` is for anything that parses it.
         // Metadata only (NFR-15): ids and timestamps, never order or payment data.
         body: JSON.stringify({
-          text: `RESTIQ: device ${alert.deviceId} (tenant ${alert.tenantId}, outlet ${alert.outletId ?? '-'}) has been silent for ${hours}h - last seen ${lastSeen}. Runbook: wiki/ops/alerts.md`,
+          text: `NiftyPOS: device ${alert.deviceId} (tenant ${alert.tenantId}, outlet ${alert.outletId ?? '-'}) has been silent for ${hours}h - last seen ${lastSeen}. Runbook: wiki/ops/alerts.md`,
           alert: { type: 'silent_device', ...alert },
         }),
         signal: AbortSignal.timeout(5000),

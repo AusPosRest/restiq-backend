@@ -6,6 +6,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Changed
+- **Rebrand to NiftyPOS** (#342): every name a customer, owner, staff member or email recipient sees now reads NiftyPOS instead of RESTIQ/Restiq - owner password-reset and tenant set-up emails, the default mail sender name (`MAIL_FROM_NAME`), Stripe plan and card-reader names on checkout and invoices, the sync-health alert text, the device-clock error message, the guest cart OpenAPI title and the README. Identifiers are unchanged: env vars (`RESTIQ_*`), `X-Restiq-*` headers, idempotency-key prefixes, the `/health` service name, database role names and repo/Fly names.
+
 ### Fixed
 - **A guest paying by phone stops a POS card-reader payment on the same bill** (#333): when a guest card payment settles the bill, any reader payment still waiting for a card on it is cancelled at Stripe (reader cleared, PaymentIntent cancelled) after the bill is written, not only marked `bill_settled` in the database - a tap can no longer charge a paid bill. If the card had already gone through, it is flagged `late_capture_refund_due` as before. Starting a phone card payment now only reuses or cancels earlier guest card attempts (`rail = card_online`), never a cashier's reader payment.
 

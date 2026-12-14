@@ -31,7 +31,7 @@ describe('MailService', () => {
     expect(url).toBe('https://api.mailjet.com/v3.1/send')
     expect((init.headers as Record<string, string>).authorization).toBe(`Basic ${Buffer.from('key:secret').toString('base64')}`)
     expect(JSON.parse(init.body as string)).toEqual({
-      Messages: [{ From: { Email: 'no-reply@idelta.com.au', Name: 'RESTIQ' }, To: [{ Email: message.to }], Subject: 'Reset', TextPart: message.text, HTMLPart: message.html }],
+      Messages: [{ From: { Email: 'no-reply@idelta.com.au', Name: 'NiftyPOS' }, To: [{ Email: message.to }], Subject: 'Reset', TextPart: message.text, HTMLPart: message.html }],
     })
   })
 

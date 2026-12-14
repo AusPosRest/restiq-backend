@@ -851,7 +851,7 @@ describe('#286 card readers and reader orders (e2e)', () => {
       const placed = (res.body as { order: OrderBody }).order
       expect(placed).toMatchObject({ status: 'paid', quantity: 2, unitPriceMinor: '29900', totalMinor: '59800', currency: 'AUD', displayName: 'Stripe Reader S700', failureMessage: null })
       expect(stripe.method('invoices.create')[0].args).toEqual([
-        { customer: 'cus_e2e', currency: 'aud', collection_method: 'charge_automatically', default_payment_method: 'pm_card_e2e', auto_advance: false, pending_invoice_items_behavior: 'exclude', description: 'Restiq card readers', metadata: { tenantId: t.tenantId, readerOrderId: placed.id } },
+        { customer: 'cus_e2e', currency: 'aud', collection_method: 'charge_automatically', default_payment_method: 'pm_card_e2e', auto_advance: false, pending_invoice_items_behavior: 'exclude', description: 'NiftyPOS card readers', metadata: { tenantId: t.tenantId, readerOrderId: placed.id } },
         { idempotencyKey: `restiq-reader-order-${placed.id}-invoice` },
       ])
       expect(stripe.method('invoiceItems.create')[0].args[0]).toMatchObject({ amount: 59800, currency: 'aud', description: '2 x Stripe Reader S700' })
