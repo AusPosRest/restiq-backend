@@ -454,19 +454,21 @@ describe('/ops/v1/tenants directory (e2e)', () => {
       expect((await authed(request(httpServer).post(`/ops/v1/tenants/${ids.bravo}/mode`)).send({ mode: 'demo', reason: 'x' })).status).toBe(400)
     })
 
-    it('refuses to put a tenant with real sales back into Test mode', async () => {
+    it('#336: puts a tenant with real sales back into Test mode, audited', async () => {
       const outlet = await prisma.outlet.findFirstOrThrow({ where: { tenantId: ids.alpha } })
       const order = await prisma.order.create({ data: { tenantId: ids.alpha, outletId: outlet.id, status: 'closed' } })
       await prisma.bill.create({
         data: { tenantId: ids.alpha, outletId: outlet.id, orderId: order.id, billNumber: 1, subtotalMinor: 100n, taxMinor: 0n, status: 'finalized', finalizedAt: new Date() },
       })
+      const { liveSince } = await prisma.tenant.findUniqueOrThrow({ where: { id: ids.alpha } })
       try {
-        const res = await authed(request(httpServer).post(`/ops/v1/tenants/${ids.alpha}/mode`)).send({ mode: 'test', reason: 'Oops' })
-        expect(res.status).toBe(409)
-        expect((res.body as { error: { code: string } }).error.code).toBe('tenant_has_live_sales')
-        expect((await prisma.tenant.findUniqueOrThrow({ where: { id: ids.alpha } })).liveSince).not.toBeNull()
-        expect(await prisma.auditEvent.count({ where: { tenantId: ids.alpha, action: 'tenant.switched_to_test' } })).toBe(0)
+        const res = await authed(request(httpServer).post(`/ops/v1/tenants/${ids.alpha}/mode`)).send({ mode: 'test', reason: 'Still testing' })
+        expect(res.status).toBe(200)
+        expect((await prisma.tenant.findUniqueOrThrow({ where: { id: ids.alpha } })).liveSince).toBeNull()
+        expect(await prisma.auditEvent.count({ where: { tenantId: ids.alpha, action: 'tenant.switched_to_test' } })).toBe(1)
       } finally {
+        await prisma.tenant.update({ where: { id: ids.alpha }, data: { liveSince } })
+        await prisma.auditEvent.deleteMany({ where: { tenantId: ids.alpha, action: 'tenant.switched_to_test' } })
         await prisma.bill.deleteMany({ where: { orderId: order.id } })
         await prisma.order.delete({ where: { id: order.id } })
       }
