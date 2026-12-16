@@ -141,7 +141,10 @@ describe('hub bootstrap import and pull from the cloud (e2e)', () => {
     expect(await counts()).toEqual(Object.fromEntries(CLOUD_TABLES.map((t) => [t, payload.data[t].length])))
     expect(payload.data.stations).toHaveLength(1)
     for (const table of CLOUD_TABLES) {
-      const sent = [...payload.data[table]].sort((a, b) => String(a.id).localeCompare(String(b.id)))
+      // #344: the cloud never sends pin_encrypted (sync.e2e-spec proves it), so the hub's own column stays null.
+      const sent = payload.data[table]
+        .map((row) => (table === 'staff_users' ? { ...row, pin_encrypted: null } : row))
+        .sort((a, b) => String(a.id).localeCompare(String(b.id)))
       expect(await hubRows(table), table).toEqual(sent)
     }
     expect(await readMeta(hub)).toMatchObject({ tenantId: device.tenantId, outletId: device.outletId, cursor: payload.cursor })

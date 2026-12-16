@@ -17,6 +17,7 @@ import { randomInt } from 'node:crypto'
 import type { Prisma } from '../../generated/prisma/client'
 import { AdminPrincipal, Permission, permissionsFor, RegionRegistryService, uuidv7 } from '../../platform'
 import { setTenantContext } from '../menu/tenant-context'
+import { decryptPin, encryptPin } from './pin-cipher'
 import { CreateStaffDto, UpdateStaffDto } from './staff.dtos'
 
 const PIN_LENGTH = 4
@@ -57,6 +58,7 @@ interface StaffWithRole {
   roleId: string
   outletIds: string[]
   pinHash: string | null
+  pinEncrypted: string | null
   pinRevokedAt: Date | null
   createdAt: Date
   updatedAt: Date
@@ -227,7 +229,11 @@ export class StaffService {
       // Re-issuing always supersedes any prior PIN, revoked or not - a fresh
       // PIN is unconditionally active from this point.
       // #169: and ends every session opened with the old PIN.
-      await tx.staffUser.update({ where: { id: staffId }, data: { pinHash, pinIssuedAt: new Date(), pinRevokedAt: null, sessionVersion: { increment: 1 } } })
+      // #344: plus the encrypted copy revealPin opens (null while STAFF_PIN_KEY is unset).
+      await tx.staffUser.update({
+        where: { id: staffId },
+        data: { pinHash, pinEncrypted: encryptPin(staffId, pin), pinIssuedAt: new Date(), pinRevokedAt: null, sessionVersion: { increment: 1 } },
+      })
     })
 
     return { pin }
@@ -242,7 +248,12 @@ export class StaffService {
       if (staff.pinRevokedAt) throw new ConflictException({ code: 'conflict', message: 'This PIN is already revoked' })
 
       const now = new Date()
-      const updated = await tx.staffUser.update({ where: { id: staffId }, data: { pinRevokedAt: now, sessionVersion: { increment: 1 } }, include: STAFF_INCLUDE })
+      // #344: a revoked PIN is never viewable again, so its readable copy goes too (the hash stays as history).
+      const updated = await tx.staffUser.update({
+        where: { id: staffId },
+        data: { pinRevokedAt: now, pinEncrypted: null, sessionVersion: { increment: 1 } },
+        include: STAFF_INCLUDE,
+      })
 
       // AD-6: PIN revoke is destructive and security-relevant, so it carries
       // an audited reason in the same transaction as the mutation - unlike
@@ -252,6 +263,28 @@ export class StaffService {
       })
 
       return toStaffView(updated)
+    })
+  }
+
+  /**
+   * #344: the staff member's current PIN, for the owner (or an operator in
+   * service mode). Every view is audited, since anyone who can open the Staff
+   * page can read a PIN this way.
+   */
+  async revealPin(owner: AdminPrincipal, staffId: string): Promise<{ pin: string }> {
+    const plane = this.plane()
+    return plane.$transaction(async (tx) => {
+      await setTenantContext(tx, owner.tenantId)
+      const staff = await this.findOwnedStaff(tx, owner.tenantId, staffId)
+      if (pinStatus(staff) !== 'active') throw new ConflictException({ code: 'conflict', message: 'This staff member has no active PIN' })
+      const pin = staff.pinEncrypted ? decryptPin(staffId, staff.pinEncrypted) : null
+      if (pin === null) {
+        throw new ConflictException({ code: 'pin_not_viewable', message: 'This PIN was set before PINs could be viewed. Reset it to see the new one.' })
+      }
+      await tx.auditEvent.create({
+        data: { tenantId: owner.tenantId, actorId: owner.id, actorEmail: owner.email, action: 'staff.pin_viewed', reason: `Viewed PIN of ${staff.name}`, occurredAt: new Date() },
+      })
+      return { pin }
     })
   }
 }

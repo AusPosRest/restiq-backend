@@ -773,9 +773,12 @@ model ChecklistProgress {
 // (tenants.service.ts SYSTEM_ROLES) - no free-text roles in v1, so roleId is
 // a required FK rather than a string column, and the FK itself is the
 // enforcement that a staff member can only ever hold a role that exists.
-// Only the PIN's argon2 hash is stored (never the raw PIN, same posture as
-// owner_users.password_hash); pinRevokedAt marks a PIN inactive without
-// erasing the issuance history.
+// Sign-in checks only the PIN's argon2 hash (same posture as
+// owner_users.password_hash). #344: the owner can view a current PIN, so
+// pinEncrypted also keeps an AES-256-GCM copy (pin-cipher.ts, key in
+// STAFF_PIN_KEY, never in the database); it is cleared on revoke and never
+// synced to hub tills. pinRevokedAt marks a PIN inactive without erasing the
+// issuance history.
 model StaffUser {
   id             String    @id @default(uuid(7)) @db.Uuid
   tenantId       String    @map("tenant_id") @db.Uuid
@@ -783,6 +786,7 @@ model StaffUser {
   name           String
   email          String?
   pinHash        String?   @map("pin_hash")
+  pinEncrypted   String?   @map("pin_encrypted")
   pinIssuedAt    DateTime? @map("pin_issued_at") @db.Timestamptz(6)
   pinRevokedAt   DateTime? @map("pin_revoked_at") @db.Timestamptz(6)
   // #197: the outlets this person may sign in at; empty = every outlet.

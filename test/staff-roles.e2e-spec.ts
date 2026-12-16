@@ -1,7 +1,8 @@
 // tenant-admin/CAP-7 success criteria, end to end: an owner can list the six
 // seeded system roles, create/update staff scoped to their own tenant with
 // one of those roles, and never a free-text or foreign-tenant role (400); PIN
-// issuance stores only an argon2 hash and returns the raw PIN once; PIN
+// issuance stores an argon2 hash for sign-in plus an encrypted copy the owner
+// can view (#344, audited); PIN
 // revoke requires a reason, is audited (AD-6), and a revoked PIN can never
 // authenticate again; the go-live checklist's 'staff' step flips on the
 // first staff member created for the tenant.
@@ -12,9 +13,10 @@ import request from 'supertest'
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from 'vitest'
 import { AppModule } from '../src/app.module'
 import { createPrismaClient, PrismaClient } from '../src/db/client'
-import { signAdminToken, uuidv7 } from '../src/platform'
+import { signAdminToken, signServiceToken, uuidv7 } from '../src/platform'
 
 const SYSTEM_ROLES = ['Owner', 'Manager', 'Cashier', 'Waiter', 'Kitchen', 'Accountant']
+const OPERATOR_EMAIL = 'pin-viewer-operator-344@restiq.example'
 
 interface RoleView {
   id: string
@@ -154,6 +156,8 @@ describe('/admin/v1/staff and /admin/v1/roles (e2e)', () => {
   let httpServer: Parameters<typeof request>[0]
 
   beforeAll(async () => {
+    // #344: viewing PINs needs the key; set before the app boots, as other specs set their secrets.
+    process.env.STAFF_PIN_KEY = 'staff-roles-spec-key-at-least-32-characters'
     prisma = createPrismaClient()
     await wipe(prisma)
 
@@ -164,6 +168,7 @@ describe('/admin/v1/staff and /admin/v1/roles (e2e)', () => {
   })
 
   afterAll(async () => {
+    await prisma.operatorUser.deleteMany({ where: { email: OPERATOR_EMAIL } })
     await app.close()
     await prisma.$disconnect()
   })
@@ -376,7 +381,7 @@ describe('/admin/v1/staff and /admin/v1/roles (e2e)', () => {
       return res.body as StaffView
     }
 
-    it('issues a 4-digit PIN, storing only its argon2 hash', async () => {
+    it('issues a 4-digit PIN, storing its argon2 hash for sign-in', async () => {
       const { tenantId, token } = await createOwner(prisma)
       const roles = await seedRoles(prisma, tenantId)
       const staff = await createStaff(token, roles.Waiter)
@@ -454,6 +459,81 @@ describe('/admin/v1/staff and /admin/v1/roles (e2e)', () => {
 
       const revokeRes = await authed(request(httpServer).post(`/admin/v1/staff/${staff.id}/revoke-pin`), ownerA.token).send({ reason: 'x' })
       expect(revokeRes.status).toBe(404)
+    })
+  })
+
+  // #344: the owner (or an operator in service mode) can view a current PIN; every view is audited.
+  describe('POST /admin/v1/staff/:id/reveal-pin', () => {
+    async function staffWithPin(token: string, roleId: string): Promise<{ staffId: string; pin: string }> {
+      const created = await authed(request(httpServer).post('/admin/v1/staff'), token).send({ name: 'Priya Nair', roleId })
+      const staffId = (created.body as StaffView).id
+      const issued = await authed(request(httpServer).post(`/admin/v1/staff/${staffId}/pin`), token)
+      return { staffId, pin: (issued.body as { pin: string }).pin }
+    }
+
+    it('returns the issued PIN and audits the view', async () => {
+      const { tenantId, token } = await createOwner(prisma)
+      const roles = await seedRoles(prisma, tenantId)
+      const { staffId, pin } = await staffWithPin(token, roles.Waiter)
+
+      const row = await prisma.staffUser.findUniqueOrThrow({ where: { id: staffId } })
+      expect(row.pinEncrypted).toMatch(/^v1\./)
+
+      const res = await authed(request(httpServer).post(`/admin/v1/staff/${staffId}/reveal-pin`), token)
+      expect(res.status).toBe(200)
+      expect(res.body).toEqual({ pin })
+
+      const audit = await prisma.auditEvent.findMany({ where: { tenantId, action: 'staff.pin_viewed' } })
+      expect(audit).toHaveLength(1)
+      expect(audit[0]?.reason).toBe('Viewed PIN of Priya Nair')
+    })
+
+    it('409 pin_not_viewable for a PIN issued before PINs were kept encrypted', async () => {
+      const { tenantId, token } = await createOwner(prisma)
+      const roles = await seedRoles(prisma, tenantId)
+      const { staffId } = await staffWithPin(token, roles.Waiter)
+      await prisma.staffUser.update({ where: { id: staffId }, data: { pinEncrypted: null } })
+
+      const res = await authed(request(httpServer).post(`/admin/v1/staff/${staffId}/reveal-pin`), token)
+      expect(res.status).toBe(409)
+      expect((res.body as { error: { code: string } }).error.code).toBe('pin_not_viewable')
+    })
+
+    it('409 after revoke, and revoke clears the encrypted copy', async () => {
+      const { tenantId, token } = await createOwner(prisma)
+      const roles = await seedRoles(prisma, tenantId)
+      const { staffId } = await staffWithPin(token, roles.Waiter)
+      await authed(request(httpServer).post(`/admin/v1/staff/${staffId}/revoke-pin`), token).send({ reason: 'Left the outlet' })
+
+      expect((await prisma.staffUser.findUniqueOrThrow({ where: { id: staffId } })).pinEncrypted).toBeNull()
+      const res = await authed(request(httpServer).post(`/admin/v1/staff/${staffId}/reveal-pin`), token)
+      expect(res.status).toBe(409)
+      expect((res.body as { error: { code: string } }).error.code).toBe('conflict')
+    })
+
+    it('404s for a staff member belonging to another tenant', async () => {
+      const ownerA = await createOwner(prisma, 'Tenant A')
+      const ownerB = await createOwner(prisma, 'Tenant B')
+      const rolesB = await seedRoles(prisma, ownerB.tenantId)
+      const { staffId } = await staffWithPin(ownerB.token, rolesB.Manager)
+
+      const res = await authed(request(httpServer).post(`/admin/v1/staff/${staffId}/reveal-pin`), ownerA.token)
+      expect(res.status).toBe(404)
+      expect(await prisma.auditEvent.count({ where: { action: 'staff.pin_viewed' } })).toBe(0)
+    })
+
+    it('allows an operator in service mode, audited under the operator', async () => {
+      const { tenantId, token } = await createOwner(prisma)
+      const roles = await seedRoles(prisma, tenantId)
+      const { staffId, pin } = await staffWithPin(token, roles.Waiter)
+      await prisma.operatorUser.deleteMany({ where: { email: OPERATOR_EMAIL } })
+      const operator = await prisma.operatorUser.create({ data: { email: OPERATOR_EMAIL, passwordHash: await argon2.hash('irrelevant-here') } })
+      const serviceToken = signServiceToken({ operatorId: operator.id, operatorEmail: OPERATOR_EMAIL, tenantId, operatorSessionVersion: operator.sessionVersion })
+
+      const res = await authed(request(httpServer).post(`/admin/v1/staff/${staffId}/reveal-pin`), serviceToken)
+      expect(res.status).toBe(200)
+      expect(res.body).toEqual({ pin })
+      expect(await prisma.auditEvent.findFirst({ where: { tenantId, action: 'staff.pin_viewed' } })).toMatchObject({ actorId: operator.id, actorEmail: OPERATOR_EMAIL })
     })
   })
 
