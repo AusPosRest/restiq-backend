@@ -5,7 +5,7 @@ import 'reflect-metadata'
 import { NestFactory } from '@nestjs/core'
 import type { NestExpressApplication } from '@nestjs/platform-express'
 import { AppModule } from './app.module'
-import { assertProductionConfig } from './platform'
+import { appOrigins, assertProductionConfig } from './platform'
 
 async function bootstrap(): Promise<void> {
   // restiq-backend#175: a production boot with a missing/unsafe setting stops here, listing all of them.
@@ -35,7 +35,8 @@ async function bootstrap(): Promise<void> {
   app.useBodyParser('json', { limit: '512kb' })
   // #282: rawBody (above) keeps req.rawBody for Stripe webhook signature checks.
   // credentials: the operator's session cookie rides this same path.
-  app.enableCors({ origin: webOrigin, credentials: true })
+  // #346: plus the Android app's bundled screens (APP_ORIGINS), which send a bearer token and no cookie.
+  app.enableCors({ origin: [webOrigin, ...appOrigins(process.env)], credentials: true })
 
   // .env sets 8180 on the dev machine. This fallback matches Fly's internal_port,
   // so fly.toml needs no [env] block.

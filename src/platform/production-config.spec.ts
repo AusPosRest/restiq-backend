@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { assertProductionConfig, productionConfigProblems } from './production-config'
+import { appOrigins, assertProductionConfig, productionConfigProblems } from './production-config'
 
 const s = (c: string) => c.repeat(40)
 const GOOD = {
@@ -52,6 +52,18 @@ describe('production config (#175)', () => {
     const noMailjet = { MAILJET_API_KEY: undefined, MAILJET_API_SECRET: undefined, MAIL_FROM_EMAIL: undefined }
     expect(productionConfigProblems({ ...GOOD, ...noMailjet, MAIL_PROVIDER: 'simulator', ALERT_WEBHOOK_URL: 'off' })).toEqual([])
     expect(productionConfigProblems({ ...GOOD, MAIL_PROVIDER: undefined }).join(' ')).toMatch(/MAIL_PROVIDER must be mailjet/)
+  })
+
+  it('reads the app origins CORS also allows, and refuses anything that is not a bare origin (#346)', () => {
+    expect(appOrigins({})).toEqual([])
+    expect(appOrigins({ APP_ORIGINS: ' https://appassets.androidplatform.net , http://127.0.0.1:4173 ' })).toEqual(['https://appassets.androidplatform.net', 'http://127.0.0.1:4173'])
+    expect(() => appOrigins({ APP_ORIGINS: 'https://app.example/path' })).toThrow(/APP_ORIGINS/)
+    expect(() => appOrigins({ APP_ORIGINS: '*' })).toThrow(/APP_ORIGINS/)
+  })
+
+  it('requires https app origins in production (#346)', () => {
+    expect(productionConfigProblems({ ...GOOD, APP_ORIGINS: 'https://appassets.androidplatform.net' })).toEqual([])
+    expect(productionConfigProblems({ ...GOOD, APP_ORIGINS: 'http://127.0.0.1:4173' }).join(' ')).toMatch(/APP_ORIGINS must list https/)
   })
 
   it('only enforces in production', () => {
