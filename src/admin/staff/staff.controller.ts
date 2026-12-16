@@ -34,4 +34,12 @@ export class AdminStaffController {
   revokePin(@CurrentOwner() owner: AdminPrincipal, @Param('id') id: string, @Body() dto: RevokePinDto): Promise<StaffView> {
     return this.staff.revokePin(owner, id, dto.reason)
   }
+
+  // #344: POST, not GET - it writes an audit row and the answer must never be cached.
+  // Not @OwnerOnly(): an operator in service mode may view a PIN too.
+  @Post(':id/reveal-pin')
+  @HttpCode(200)
+  revealPin(@CurrentOwner() owner: AdminPrincipal, @Param('id') id: string): Promise<{ pin: string }> {
+    return this.staff.revealPin(owner, id)
+  }
 }

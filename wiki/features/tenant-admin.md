@@ -633,8 +633,8 @@ built here, story by story.
     4-digit PIN (`node:crypto` `randomInt`), stores only its argon2 hash
     (`pin_hash`), sets `pin_issued_at`, clears `pin_revoked_at` - re-issuing
     always supersedes any prior PIN, revoked or not. The raw PIN is returned
-    exactly once, never persisted or logged, same posture as an enrolment
-    code.
+    in the reply and never logged. #344: when `STAFF_PIN_KEY` is set it is
+    also kept encrypted (`pin_encrypted`, see reveal-pin below).
   - `POST /admin/v1/staff/:id/revoke-pin` -> `{ reason }` -> updated
     `StaffView` (200). `reason` is required (400 without one); revocation
     sets `pin_revoked_at` and writes an `audit_events` row
@@ -642,7 +642,18 @@ built here, story by story.
     - PIN revoke is destructive and security-relevant. 409 if the staff
     member has no PIN, or the PIN is already revoked (same pattern as device
     revoke: revocation never deletes, and re-revoking is a conflict, not a
-    silent no-op).
+    silent no-op). #344: also clears `pin_encrypted`.
+  - `POST /admin/v1/staff/:id/reveal-pin` -> `{ pin }` (200, #344). The
+    owner, or an operator in service mode (not `@OwnerOnly()`), sees the
+    current PIN. `pin_encrypted` is AES-256-GCM (`pin-cipher.ts`, key = sha256
+    of `STAFF_PIN_KEY`, staff id as AAD, format `v1.<iv>.<tag>.<ciphertext>`).
+    Every view writes an `audit_events` row `staff.pin_viewed` ("Viewed PIN
+    of <name>"). 409 `conflict` when the PIN is not active; 409
+    `pin_not_viewable` when there is no readable copy (issued before #344, or
+    the key is unset or changed): reset the PIN to see the new one. 404 for
+    another tenant's staff. POST so the reply is never cached. Hub tills
+    never get `pin_encrypted`: bootstrap and pull strip it
+    (`to_jsonb(t) - 'pin_encrypted'`), and the hub stores it as null.
   - **Checklist integration:** see CAP-2 above.
   - **Cross-tenant isolation:** every staff lookup filters by `id` then
     checks `tenantId === owner.tenantId` before touching the row (404
@@ -782,7 +793,7 @@ built here, story by story.
   schema) - CAP-6 adds no columns; it's a second reader/writer of the same
   tables through the same service (AD-12).
 - `staff_users` (new, CAP-7) - `{ id, tenantId, roleId, name, email?,
-  pinHash?, pinIssuedAt?, pinRevokedAt?, createdAt, updatedAt }`, RLS
+  pinHash?, pinEncrypted? (#344), pinIssuedAt?, pinRevokedAt?, createdAt, updatedAt }`, RLS
   `tenant_isolation` + `operator_read`. Distinct from `owner_users` (the
   admin console principal) the same way `OperatorUser`/`OwnerUser` are
   already kept apart - staff sign into the POS with a PIN, never the admin

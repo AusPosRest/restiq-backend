@@ -281,6 +281,8 @@ describe('/sync/v1 (e2e)', () => {
       const seed = await seedTenant('Spice Route')
       const other = await seedTenant('Other Place')
       const hub = await enrolHub(seed)
+      // #344: the encrypted PIN copy must never reach a hub.
+      await prisma.staffUser.update({ where: { id: seed.cashierId }, data: { pinEncrypted: 'v1.not.sent.anywhere' } })
       // Changes become visible to pull once settled (30 s); age the seed rows.
       await prisma.$executeRaw`UPDATE sync_changes SET changed_at = now() - interval '1 minute'`
 
@@ -294,6 +296,7 @@ describe('/sync/v1 (e2e)', () => {
       expect(body.data.dining_tables.map((r) => r.id)).toEqual([seed.tableId])
       expect(body.data.outlets.map((r) => r.id)).toEqual([seed.outletId])
       expect(body.data.staff_users.find((r) => r.id === seed.cashierId)?.pin_hash).toEqual(expect.stringContaining('$argon2'))
+      expect(body.data.staff_users.every((r) => !('pin_encrypted' in r))).toBe(true)
       // #292: the hub's own tenant row (never another tenant's) and its brands.
       expect(body.data.tenants).toHaveLength(1)
       expect(body.data.tenants[0]).toMatchObject({ id: seed.tenantId, name: 'Spice Route', country: 'IN', status: 'active', max_offline_hours: 24, deleted_at: null })
@@ -321,6 +324,15 @@ describe('/sync/v1 (e2e)', () => {
       const tenantChanges = (pull2.body as { changes: unknown[] }).changes
       expect(tenantChanges).toHaveLength(1)
       expect(tenantChanges[0]).toMatchObject({ entity: 'tenants', id: seed.tenantId, data: { live_since: null } })
+
+      // #344: nor through pull.
+      const cursor3 = (pull2.body as { nextCursor: string }).nextCursor
+      await prisma.staffUser.update({ where: { id: seed.cashierId }, data: { name: 'Renamed Cashier' } })
+      await prisma.$executeRaw`UPDATE sync_changes SET changed_at = now() - interval '1 minute'`
+      const pull3 = await signed(hub, 'GET', `/sync/v1/pull?cursor=${cursor3}`)
+      const staffChange = (pull3.body as { changes: { entity: string; data?: Record<string, unknown> }[] }).changes.find((c) => c.entity === 'staff_users')
+      expect(staffChange?.data).toMatchObject({ id: seed.cashierId, name: 'Renamed Cashier' })
+      expect(staffChange?.data).not.toHaveProperty('pin_encrypted')
     })
 
     it('answers 410 cursor_expired for a cursor older than the kept 30 days, and bootstrap still works', async () => {
