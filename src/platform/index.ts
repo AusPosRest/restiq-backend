@@ -30,7 +30,7 @@ export { AnyStaff, PERMISSIONS, permissionsFor, RequirePermission, ROLE_PERMISSI
 export type { Permission } from './permissions'
 export { GUEST_SESSION_TTL_SECONDS, signGuestToken } from './guest-jwt'
 export type { GuestPrincipal } from './guest-jwt'
-export { assertProductionConfig } from './production-config'
+export { appOrigins, assertProductionConfig } from './production-config'
 export { reserveTokenNumber } from './token-number'
 export { MailService, webLink, type InboxMessage, type MailMessage } from './mail.service'
 export { baseDomain, TENANT_HOST_HEADER, TenantAddressService } from './tenant-address.service'

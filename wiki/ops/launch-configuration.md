@@ -7,6 +7,7 @@ The API refuses to boot in production when any setting below is missing or unsaf
 - [ ] `OPS_JWT_SECRET`, `ADMIN_JWT_SECRET`, `POS_JWT_SECRET`, `GUEST_JWT_SECRET`: all different and at least 32 random characters. Generate each with `openssl rand -base64 48`.
 - [ ] `PROXY_SHARED_SECRET`: at least 32 characters. **Vercel's `PROXY_SHARED_SECRET` must have the same value.**
 - [ ] `WEB_ORIGIN`: the production web origin, https.
+- [ ] `APP_ORIGINS` (optional, #346): `https://appassets.androidplatform.net` once the Android app ships its bundled till screens. Without it those tills cannot reach the API.
 - [ ] `HOME_REGION`: must equal the region the existing tenants are registered in.
   - Check with `SELECT region, count(*) FROM tenant_registry GROUP BY region;`, which should give one row.
   - Setting a different value strands every existing tenant: `planeFor` throws.

@@ -38,6 +38,16 @@
 - Known ceiling: while Stripe is unreachable the intent stays active, so that bill cannot take a new card payment or finalise, and its reader reads busy. Chosen over the risk of a double charge.
 - The sweep is an in-process `setInterval` on every instance (Stripe's cancel is idempotent, row writes are CAS); move it to a job runner if one is ever added.
 
+## 2026-12-16 - Tills may call the API directly from the app (CORS allow-list) - #346
+
+**Decision:** CORS allows `WEB_ORIGIN` plus the origins in `APP_ORIGINS`. The Android app bundles the till, kitchen and enrolment screens (restiq-web#608, restiq-android#13) and calls `/pos/v1`, `/kitchen/v1` and `/device/v1` straight from its WebView origin instead of through the web app's proxy routes.
+
+**Why:**
+- The website was a single point of failure for tills: with its host down, a healthy API was unreachable. A bundled till needs only the API.
+- CORS is not the access control on these routes. They take a bearer token only (no cookie), and `PosAuthGuard` re-checks staff, device, outlet and role on every request, so listing an origin grants a browser nothing a non-browser client did not already have.
+- Direct calls carry no proxy secret, so the tenant-address check and the forwarded client IP do not apply to them: the tenant comes from the token, and PIN throttling uses the enrolled device's allowance or `req.ip` (`TRUST_PROXY_HOPS`).
+- New rule: app versions stay in the field after a release, so `/pos/v1`, `/kitchen/v1` and `/device/v1` changes must stay backward compatible (additive) or be versioned.
+
 ## 2026-11-21 - Operators may hold an admin-realm token in service mode (amends AD-10) - #314
 
 **Decision:** an operator can open one restaurant's owner console through an audited, address-bound handoff: ops mints a 60 s code (admin secret, audience `admin-handoff`), the web server redeems it at `<slug>.<base domain>` for a 1 h admin token marked `svc` with the operator as subject.
