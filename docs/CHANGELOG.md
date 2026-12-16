@@ -6,6 +6,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Added
+- **The owner can view a staff member's PIN** (#344): `POST /admin/v1/staff/:id/reveal-pin` -> 200 `{ pin }`, for the owner or an operator in service mode. Issuing a PIN now also stores an AES-256-GCM copy in `staff_users.pin_encrypted` (key from the new `STAFF_PIN_KEY`, at least 32 characters; unset = nothing stored and viewing is off); sign-in still checks only the argon2 hash. Every view is audited `staff.pin_viewed`. 409 `conflict` when the PIN is not active, 409 `pin_not_viewable` for a PIN issued before this change (reset it to see the new one). Revoking clears the copy. Bootstrap and pull never send `pin_encrypted` to hub tills. Migration `20261216100000_staff_pin_encrypted`.
+
 ### Changed
 - **Rebrand to NiftyPOS** (#342): every name a customer, owner, staff member or email recipient sees now reads NiftyPOS instead of RESTIQ/Restiq - owner password-reset and tenant set-up emails, the default mail sender name (`MAIL_FROM_NAME`), Stripe plan and card-reader names on checkout and invoices, the sync-health alert text, the device-clock error message, the guest cart OpenAPI title and the README. Identifiers are unchanged: env vars (`RESTIQ_*`), `X-Restiq-*` headers, idempotency-key prefixes, the `/health` service name, database role names and repo/Fly names.
 

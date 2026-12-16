@@ -41,6 +41,8 @@ describe('hub bootstrap import and pull', () => {
     seed = await seedHubTenant(cloud, source.prisma, 'Import')
     const data: Record<string, Row[]> = {}
     for (const table of CLOUD_TABLES) data[table] = await rowsOf(cloud, table)
+    // #344: the cloud strips pin_encrypted from staff rows; the hub's schema has the column, so the import must cope.
+    for (const row of data.staff_users) delete row.pin_encrypted
     // Hand-built: a second category the cloud store never had.
     extraCategoryId = uuidv7()
     data.menu_categories.push({ ...data.menu_categories[0], id: extraCategoryId, name: 'Drinks' })
@@ -63,6 +65,10 @@ describe('hub bootstrap import and pull', () => {
     await importBootstrap(hub, payload, dataDir)
     expect(await counts()).toEqual(expected())
     expect(await rowsOf(hub, 'menu_items')).toEqual(payload.data.menu_items)
+    // #344: staff rows arrive without pin_encrypted and land with it null.
+    const staff = await rowsOf(hub, 'staff_users')
+    expect(staff.length).toBeGreaterThan(0)
+    expect(staff.map((r) => r.pin_encrypted)).toEqual(staff.map(() => null))
 
     const meta = await readMeta(hub)
     expect(meta).toMatchObject({ tenantId: seed.tenantId, outletId: seed.outletId, deviceId: null, cursor: '7', policy: payload.policy, permissions: payload.permissions, locked: false })

@@ -111,6 +111,11 @@ export interface SyncChangeView {
   data?: Row
 }
 
+// #344: the encrypted staff PIN never leaves the cloud database. Removed from every
+// row bootstrap and pull send (a no-op for tables without the column); the hub's
+// import fills keys the payload lacks with null.
+const HUB_ROW = `to_jsonb(t) - 'pin_encrypted'`
+
 function isCloudTable(name: string): name is CloudTable {
   return (CLOUD_TABLES as readonly string[]).includes(name)
 }
@@ -191,7 +196,7 @@ export class SyncService implements OnModuleInit, OnModuleDestroy {
 
   private async rows(tx: Tx, device: DevicePrincipal, table: string, where: string): Promise<Row[]> {
     const [{ rows }] = await tx.$queryRawUnsafe<[{ rows: Row[] }]>(
-      `SELECT coalesce(jsonb_agg(to_jsonb(t)), '[]'::jsonb) AS rows FROM "${table}" t WHERE ${where}`,
+      `SELECT coalesce(jsonb_agg(${HUB_ROW}), '[]'::jsonb) AS rows FROM "${table}" t WHERE ${where}`,
       device.tenantId,
       device.outletId,
     )
@@ -271,7 +276,7 @@ export class SyncService implements OnModuleInit, OnModuleDestroy {
           continue
         }
         const [found] = await tx.$queryRawUnsafe<{ row: Row }[]>(
-          `SELECT to_jsonb(t) AS row FROM "${change.entity}" t WHERE t.id = $3::uuid AND ${scopeSql(change.entity)}`,
+          `SELECT ${HUB_ROW} AS row FROM "${change.entity}" t WHERE t.id = $3::uuid AND ${scopeSql(change.entity)}`,
           device.tenantId,
           device.outletId,
           change.entity_id,

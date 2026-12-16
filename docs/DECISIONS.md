@@ -1,5 +1,15 @@
 # Architecture decisions
 
+## 2026-12-16 - Staff PINs are also kept encrypted so the owner can view them - #344
+
+**Decision:** issuing a staff PIN stores, beside the argon2 `pin_hash` used for sign-in, an AES-256-GCM copy in `staff_users.pin_encrypted`, which `POST /admin/v1/staff/:id/reveal-pin` opens for the owner or an operator in service mode.
+
+**Why:**
+- The product owner decided owners must be able to see a staff member's current PIN; resetting and handing out a new one every time someone forgets it was the only option before.
+- Accepted trade-off: anyone who can open the Staff page (the owner, or an operator in service mode) can read every active PIN, and a 4-digit PIN is the only thing the POS asks for.
+- Mitigations: every view is audited (`staff.pin_viewed`); the key (`STAFF_PIN_KEY`) lives in the app's secrets, never the database, so a database dump alone does not reveal PINs; the staff id is the GCM AAD, so a copy moved onto another row does not open; `pin_encrypted` is never synced to hub tills; revoking clears it.
+- Sign-in is untouched and keeps using only the hash. PINs issued before this change stay unviewable (409 `pin_not_viewable`) until reset; changing the key does the same to every stored copy.
+
 ## 2026-12-14 - Rebrand to NiftyPOS (visible text only; identifiers stay) - #342
 
 **Decision:** the product is called NiftyPOS (niftypos.com.au). Only text people can see changes: emails, mail sender default, Stripe product/invoice names, alert and error messages, OpenAPI title, README prose. Identifiers keep the old name: `RESTIQ_*` env vars, `X-Restiq-*` headers, Stripe idempotency-key prefixes (`restiq-...`), the `/health` service name, DB roles, repo, package and Fly app names, file names.
