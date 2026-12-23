@@ -63,6 +63,10 @@ const onReader = (readerId: string): Prisma.PaymentIntentWhereInput => ({ client
 
 // #327: how often abandoned reader intents are looked for (they are stopped at Stripe once past expiresAt).
 const READER_SWEEP_EVERY_MS = 30_000
+// #348: an idle database must be left alone, or its compute never suspends. The 30 s tick only queries this long after
+// a reader was last started or found overdue (twice INTENT_TTL_MS, so past any expiry), and hourly otherwise.
+const READER_WATCH_MS = 2 * INTENT_TTL_MS
+const READER_IDLE_SWEEP_MS = 60 * 60_000
 
 // Stripe's test cards for the simulated reader (test key only).
 const TEST_CARD = { success: '4242424242424242', failure: '4000000000000002' } as const
@@ -79,6 +83,9 @@ export class PaymentIntentsService implements OnModuleInit, OnModuleDestroy {
   private readonly logger = new Logger(PaymentIntentsService.name)
   private timer?: ReturnType<typeof setInterval>
   private sweeping = false
+  // From the start: a restart may have left a reader waiting.
+  private watchReadersUntil = Date.now() + READER_WATCH_MS
+  private lastReaderSweepAt = Date.now()
 
   constructor(
     private readonly registry: RegionRegistryService,
@@ -95,13 +102,20 @@ export class PaymentIntentsService implements OnModuleInit, OnModuleDestroy {
   onModuleInit(): void {
     if (process.env.NODE_ENV === 'test' || (!process.env.STRIPE_SECRET_KEY && !process.env.STRIPE_TEST_SECRET_KEY)) return
     this.timer = setInterval(() => {
-      void this.sweepOverdueReaderIntents().catch((error: unknown) => this.logger.error('Reader intent sweep failed', error instanceof Error ? error.message : error))
+      void this.sweepReadersIfDue().catch((error: unknown) => this.logger.error('Reader intent sweep failed', error instanceof Error ? error.message : error))
     }, READER_SWEEP_EVERY_MS)
     this.timer.unref()
   }
 
   onModuleDestroy(): void {
     if (this.timer) clearInterval(this.timer)
+  }
+
+  private async sweepReadersIfDue(): Promise<void> {
+    const now = Date.now()
+    if (now > this.watchReadersUntil && now - this.lastReaderSweepAt < READER_IDLE_SWEEP_MS) return
+    this.lastReaderSweepAt = now
+    await this.sweepOverdueReaderIntents()
   }
 
   /**
@@ -117,6 +131,9 @@ export class PaymentIntentsService implements OnModuleInit, OnModuleDestroy {
         await tx.$executeRaw`SELECT set_config('app.operator_context', 'operator', true)`
         return tx.paymentIntent.findMany({ where: { ...LIVE_READER_INTENT, status: { in: [...ACTIVE_INTENT_STATUSES] }, expiresAt: { lte: new Date() } } })
       })
+      // One Stripe could not stop stays active, so keep looking - but only hourly once it has failed for an hour
+      // (its account may be gone for good), or that one row keeps the database awake forever.
+      if (rows.some((row) => row.expiresAt.getTime() > Date.now() - READER_IDLE_SWEEP_MS)) this.watchReadersUntil = Date.now() + READER_WATCH_MS
       for (const row of rows) await this.syncQuietly(row)
     } finally {
       this.sweeping = false
@@ -297,6 +314,7 @@ export class PaymentIntentsService implements OnModuleInit, OnModuleDestroy {
    * A Stripe refusal (reader offline or busy, ...) fails the intent with Stripe's message.
    */
   private async startOnReader(tenantId: string, view: PaymentIntentView, start: ReaderStart): Promise<PaymentIntentView> {
+    this.watchReadersUntil = Date.now() + READER_WATCH_MS
     const stripe = this.stripe.client(start.mode)
     const opts = { stripeAccount: start.accountId }
     let pi: Stripe.PaymentIntent | null = null

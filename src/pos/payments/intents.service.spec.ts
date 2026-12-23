@@ -73,3 +73,67 @@ describe('simulate on a Stripe reader intent', () => {
     expect(stripeApi.testHelpers.terminal.readers.presentPaymentMethod).toHaveBeenLastCalledWith('tmr_1', { type: 'card_present', card_present: { number: '4000000000000002' } }, { stripeAccount: 'acct_1' })
   })
 })
+
+describe('the reader sweep leaves an idle database alone (#348)', () => {
+  const MINUTE = 60_000
+
+  function setup(rows: () => unknown[] = () => []) {
+    const findMany = vi.fn(() => Promise.resolve(rows()))
+    const registry = { homeRegion: () => 'x', planeFor: () => ({ $transaction: (fn: (t: unknown) => Promise<unknown>) => fn({ $executeRaw: vi.fn(), paymentIntent: { findMany } }) }) } as unknown as RegionRegistryService
+    const service = new PaymentIntentsService(registry, {} as StripeService, {} as GuestCardPaymentsService, {} as CardReadersService)
+    service.onModuleInit()
+    return { findMany, service }
+  }
+
+  beforeEach(() => {
+    vi.useFakeTimers()
+    vi.stubEnv('NODE_ENV', 'production')
+    process.env.STRIPE_SECRET_KEY = 'sk_test_x'
+  })
+  afterEach(() => {
+    vi.useRealTimers()
+    vi.unstubAllEnvs()
+  })
+
+  it('looks every 30 s for 10 minutes after a start, then once an hour', async () => {
+    const { findMany, service } = setup()
+    await vi.advanceTimersByTimeAsync(10 * MINUTE)
+    expect(findMany).toHaveBeenCalledTimes(20)
+    await vi.advanceTimersByTimeAsync(59 * MINUTE)
+    expect(findMany).toHaveBeenCalledTimes(20)
+    await vi.advanceTimersByTimeAsync(24 * 60 * MINUTE)
+    expect(findMany.mock.calls.length).toBeLessThanOrEqual(45)
+    expect(findMany.mock.calls.length).toBeGreaterThanOrEqual(43)
+    service.onModuleDestroy()
+  })
+
+  it('a payment sent to a reader brings the 30 s sweep back until past its expiry', async () => {
+    const { findMany, service } = setup()
+    await vi.advanceTimersByTimeAsync(20 * MINUTE)
+    findMany.mockClear()
+    // startOnReader fails here (no Stripe); what matters is that sending to a reader starts the watch.
+    await (service as unknown as { startOnReader: (...a: unknown[]) => Promise<unknown> }).startOnReader(TENANT, {}, {}).catch(() => undefined)
+    await vi.advanceTimersByTimeAsync(6 * MINUTE)
+    expect(findMany).toHaveBeenCalledTimes(12)
+    service.onModuleDestroy()
+  })
+
+  it('keeps looking while an overdue reader could not be stopped', async () => {
+    const { findMany, service } = setup(() => [{ id: 'i-1', tenantId: TENANT, expiresAt: new Date() }])
+    vi.spyOn(service as unknown as { syncQuietly: () => Promise<void> }, 'syncQuietly').mockResolvedValue()
+    await vi.advanceTimersByTimeAsync(30 * MINUTE)
+    expect(findMany).toHaveBeenCalledTimes(60)
+    service.onModuleDestroy()
+  })
+
+  it('goes back to hourly when a reader still cannot be stopped an hour after its payment expired', async () => {
+    const expiresAt = new Date()
+    const { findMany, service } = setup(() => [{ id: 'i-1', tenantId: TENANT, expiresAt }])
+    await vi.advanceTimersByTimeAsync(80 * MINUTE)
+    findMany.mockClear()
+    await vi.advanceTimersByTimeAsync(5 * 60 * MINUTE)
+    expect(findMany.mock.calls.length).toBeLessThanOrEqual(5)
+    expect(findMany.mock.calls.length).toBeGreaterThanOrEqual(4)
+    service.onModuleDestroy()
+  })
+})

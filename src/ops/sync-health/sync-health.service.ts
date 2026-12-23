@@ -9,6 +9,9 @@ import { RegionRegistryService } from '../../platform'
 import { ALERT_CHANNEL, AlertChannel } from './alert-channel'
 import { classifySeverity, compareSeverity, Severity } from './severity'
 
+// #348: silence is measured in days (48 h), and a query every minute keeps an idle database from ever suspending.
+const SWEEP_EVERY_MS = 60 * 60_000
+
 const SEVERITIES: readonly Severity[] = ['healthy', 'lagging', 'silent']
 
 export interface SyncHealthRow {
@@ -60,7 +63,7 @@ export class SyncHealthService implements OnModuleInit, OnModuleDestroy {
       void this.sweep().catch((error: unknown) => {
         this.logger.error('Silent-device sweep failed', error instanceof Error ? error.message : error)
       })
-    }, 60_000)
+    }, SWEEP_EVERY_MS)
   }
 
   onModuleDestroy(): void {

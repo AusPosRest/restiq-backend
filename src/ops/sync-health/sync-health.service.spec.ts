@@ -46,7 +46,7 @@ describe('silent-device sweep (#233)', () => {
     vi.stubEnv('NODE_ENV', 'development')
     const { service, notifySilentDevice } = setup()
     service.onModuleInit()
-    await vi.advanceTimersByTimeAsync(60000)
+    await vi.advanceTimersByTimeAsync(HOUR)
     expect(notifySilentDevice).toHaveBeenCalledTimes(1)
     service.onModuleDestroy()
     expect(vi.getTimerCount()).toBe(0)
