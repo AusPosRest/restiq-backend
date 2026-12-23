@@ -76,6 +76,7 @@ const INTENDED_POLICY: Readonly<Record<string, Permission | 'any_staff'>> = {
   'POST /pos/v1/bills/:id/refund': 'any_staff', // #240: service checks the PIN approver's refunds permission
   'POST /pos/v1/bills/:id/intents': 'settle_bills',
   'POST /pos/v1/payment-intents/:id/cancel': 'settle_bills',
+  'POST /pos/v1/payment-intents/:id/cancel-guest-payment': 'any_staff', // #340: the service checks the PIN approver's refunds permission
   'POST /pos/v1/payment-intents/:id/simulate': 'settle_bills',
   'POST /pos/v1/shifts': 'settle_bills',
   'POST /pos/v1/shifts/:id/close': 'settle_bills',

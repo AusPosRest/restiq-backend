@@ -17,7 +17,7 @@
 // '!**/pos/bills' exception to the pos-module-boundary rule) with no cycle.
 import { BadRequestException, ConflictException, NotFoundException } from '@nestjs/common'
 import { fireOnSend } from '../../kitchen'
-import type { Prisma } from '../../generated/prisma/client'
+import type { PaymentIntent, Prisma, Tender } from '../../generated/prisma/client'
 import { isTestSale, paymentsSimulatorFor, uuidv7 } from '../../platform'
 import { BillView, InvoiceCreditNoteView, InvoiceLineView, InvoiceView, TaxBreakdownLineView, TenderView } from './bills.dtos'
 import type { Replay } from '../sync/replay'
@@ -136,8 +136,13 @@ function computeTotalMinor(subtotalMinor: bigint, taxMinor: bigint, discountMino
   return pricesIncludeTax ? subtotalMinor - discountMinor : subtotalMinor + taxMinor - discountMinor
 }
 
-export const BILL_INCLUDE = { tenders: { orderBy: { createdAt: 'asc' as const } } } satisfies Prisma.BillInclude
+export const BILL_INCLUDE = { tenders: { orderBy: { createdAt: 'asc' as const }, include: { paymentIntent: { select: { provider: true, livemode: true } } } } } satisfies Prisma.BillInclude
 export type BillWithTenders = Prisma.BillGetPayload<{ include: typeof BILL_INCLUDE }>
+
+/** web#594: the Stripe world a payment moved money in - true = real money; null = Stripe did not take it (cash, simulated). */
+export function stripeLivemode(intent: Pick<PaymentIntent, 'provider' | 'livemode'> | null): boolean | null {
+  return intent?.provider === 'stripe' ? intent.livemode : null
+}
 
 function toTenderView(t: BillWithTenders['tenders'][number]): TenderView {
   return {
@@ -149,6 +154,7 @@ function toTenderView(t: BillWithTenders['tenders'][number]): TenderView {
     reference: t.reference,
     tenderedMinor: t.tenderedMinor === null ? null : Number(t.tenderedMinor),
     changeMinor: t.tenderedMinor === null ? null : Number(t.tenderedMinor - t.amountMinor),
+    livemode: stripeLivemode(t.paymentIntent),
     createdAt: t.createdAt.toISOString(),
   }
 }
@@ -362,7 +368,7 @@ export async function createTenderRecord(
     // Offline sync (restiq-backend#185): the hub's tender id and time.
     replay?: Replay
   },
-): Promise<BillWithTenders['tenders'][number]> {
+): Promise<Tender> {
   return tx.tender.create({
     data: {
       id: params.replay?.id ?? uuidv7(),
@@ -377,6 +383,11 @@ export async function createTenderRecord(
       tenderedMinor: params.tenderedMinor ?? null,
     },
   })
+}
+
+/** #340: the bill is held by a card payment on a guest's phone - said the same way wherever staff run into it. */
+export function guestPaying(): ConflictException {
+  return new ConflictException({ code: 'payment_pending', message: 'A guest is paying by card on their phone - wait for them to finish, or ask a manager to cancel that payment' })
 }
 
 export interface CommitFinalizeParams {
@@ -412,10 +423,12 @@ export async function commitFinalize(tx: Tx, params: CommitFinalizeParams): Prom
   // blocks (the read path will flip it to expired on its next look) - #327:
   // except one on a Stripe reader (intent-core's LIVE_READER_INTENT), which
   // can still take a card until it is stopped at Stripe.
-  const pendingIntents = await tx.paymentIntent.count({
+  const pendingIntents = await tx.paymentIntent.findMany({
     where: { billId: bill.id, status: { in: ['created', 'pending'] }, OR: [{ expiresAt: { gt: new Date() } }, { provider: 'stripe', rail: 'card_terminal', providerRef: { not: null } }] },
+    select: { rail: true },
   })
-  if (pendingIntents > 0) {
+  if (pendingIntents.some((intent) => intent.rail === 'card_online')) throw guestPaying()
+  if (pendingIntents.length > 0) {
     throw new ConflictException({
       code: 'payment_pending',
       message: 'A payment is still waiting on the terminal - wait for it to complete or cancel it before finalising',

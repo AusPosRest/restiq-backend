@@ -10,17 +10,17 @@
 // this file writes `provider: 'simulated'` / `clientPayload: { simulated:
 // true }` and where simulate() is the confirmation trigger - a webhook
 // handler (B6) calls the same confirmIntent.
-import { BadRequestException, ConflictException, ForbiddenException, Injectable, Logger, NotFoundException, OnModuleDestroy, OnModuleInit } from '@nestjs/common'
+import { BadGatewayException, BadRequestException, ConflictException, ForbiddenException, Injectable, Logger, NotFoundException, OnModuleDestroy, OnModuleInit } from '@nestjs/common'
 import Stripe from 'stripe'
 import type { Prisma } from '../../generated/prisma/client'
 import { applicationFeeMinor, GuestCardPaymentsService } from '../../guest'
 import { CardReadersService, CardReaderView } from '../../ops'
-import { accountFor, modeOf, paymentsSimulatorFor, PosPrincipal, RegionRegistryService, StripeMode, stripeModeFor, StripeService, stripeTestKey, uuidv7 } from '../../platform'
-import { isUniqueViolation, loadBill, lockBill, refreshOpenBillTotals, toBillView } from '../bills'
+import { accountFor, ManagerApproval, modeOf, paymentsSimulatorFor, PosPrincipal, RegionRegistryService, StripeMode, stripeModeFor, StripeService, stripeTestKey, uuidv7 } from '../../platform'
+import { guestPaying, isUniqueViolation, loadBill, lockBill, refreshOpenBillTotals, toBillView } from '../bills'
 import { setTenantContext } from '../tenant-context'
 import { linkedPeripheral, queueFor } from '../device-routing'
-import { ACTIVE_INTENT_STATUSES, confirmIntent, expireIfDue, failIntent, INTENT_INCLUDE, IntentRow, isIntentActive, LIVE_READER_INTENT, toPaymentIntentView } from './intent-core'
-import { CreatePaymentIntentDto, PaymentIntentView, SimulateIntentDto } from './intents.dtos'
+import { ACTIVE_INTENT_STATUSES, confirmIntent, expireIfDue, failIntent, GUEST_CARD_INTENT, INTENT_INCLUDE, IntentRow, isIntentActive, LIVE_READER_INTENT, toPaymentIntentView } from './intent-core'
+import { ActiveIntentView, CreatePaymentIntentDto, PaymentIntentView, SimulateIntentDto } from './intents.dtos'
 
 type Tx = Prisma.TransactionClient
 // A payment_intents row without its tender - what the cross-tenant sweep can read.
@@ -56,6 +56,12 @@ export async function stripeTerminalFor(tx: Tx, tenantId: string, outletId: stri
 }
 
 const isStripeReaderIntent = (intent: Pick<IntentRow, 'provider' | 'rail'>): boolean => intent.provider === 'stripe' && intent.rail === 'card_terminal'
+
+const isGuestCardIntent = (intent: Pick<IntentRow, 'provider' | 'rail'>): boolean => intent.provider === 'stripe' && intent.rail === 'card_online'
+
+function cancelFailed(why: string): BadGatewayException {
+  return new BadGatewayException({ code: 'cancel_failed', message: `${why} Nothing was changed - try again in a moment.` })
+}
 
 // #328: an intent holding its reader - any active one, except a reservation that never reached Stripe and ran out.
 const holdsReader = (): Prisma.PaymentIntentWhereInput => ({ provider: 'stripe', rail: 'card_terminal', status: { in: [...ACTIVE_INTENT_STATUSES] }, OR: [{ providerRef: { not: null } }, { expiresAt: { gt: new Date() } }] })
@@ -191,6 +197,8 @@ export class PaymentIntentsService implements OnModuleInit, OnModuleDestroy {
       // partial unique index is free for the new one.
       const active = await tx.paymentIntent.findFirst({ where: { billId, shareId: null, status: { in: [...ACTIVE_INTENT_STATUSES] } }, include: INTENT_INCLUDE })
       if (active && isIntentActive(await expireIfDue(tx, active))) {
+        // #340: the guest is paying on their phone - there is nothing to cancel on the terminal.
+        if (active.rail === 'card_online') throw guestPaying()
         // restiq-backend#210 (PE-22): staff-facing copy, no ids.
         throw new ConflictException({ code: 'intent_active', message: 'A card payment for this bill is already waiting on the terminal - cancel it there or wait for it to finish' })
       }
@@ -401,17 +409,30 @@ export class PaymentIntentsService implements OnModuleInit, OnModuleDestroy {
    * GET bills/:id/intents/active - the settle screen's resume after a reload: the bill's newest
    * still-open card terminal intent at this outlet (synced from Stripe for a reader intent, so it
    * may come back already settled), or null. #327: an overdue reader intent is found too - its sync stops it at Stripe.
+   * #340: `guestPayments` are the card payments open on guests' phones, which hold the bill just the same.
    */
-  async activeForBill(staff: PosPrincipal, billId: string): Promise<{ intent: PaymentIntentView | null }> {
-    const row = await this.plane().$transaction(async (tx) => {
+  async activeForBill(staff: PosPrincipal, billId: string): Promise<ActiveIntentView> {
+    const { row, guestPayments } = await this.plane().$transaction(async (tx) => {
       await setTenantContext(tx, staff.tenantId)
-      return tx.paymentIntent.findFirst({
+      const guests = await tx.paymentIntent.findMany({
+        where: { tenantId: staff.tenantId, billId, outletId: staff.outletId, ...GUEST_CARD_INTENT, status: { in: [...ACTIVE_INTENT_STATUSES] }, expiresAt: { gt: new Date() } },
+        orderBy: { createdAt: 'asc' },
+      })
+      const shares = await tx.billShare.findMany({ where: { id: { in: guests.flatMap((g) => g.shareId ?? []) } }, select: { id: true, guestName: true } })
+      const guestPayments = guests.map((g) => ({
+        id: g.id,
+        guestName: shares.find((s) => s.id === g.shareId)?.guestName ?? null,
+        amountMinor: Number(g.amountMinor),
+        startedAt: g.createdAt.toISOString(),
+      }))
+      const row = await tx.paymentIntent.findFirst({
         where: { tenantId: staff.tenantId, billId, outletId: staff.outletId, rail: 'card_terminal', status: { in: [...ACTIVE_INTENT_STATUSES] }, OR: [{ expiresAt: { gt: new Date() } }, LIVE_READER_INTENT] },
         orderBy: { createdAt: 'desc' },
         select: { id: true },
       })
+      return { row, guestPayments }
     })
-    return { intent: row ? await this.getIntent(staff, row.id) : null }
+    return { intent: row ? await this.getIntent(staff, row.id) : null, guestPayments }
   }
 
   /** GET outlets/:outletId/card-readers (#286) - the readers the POS can send a payment to; empty while the simulated terminal applies. */
@@ -439,6 +460,9 @@ export class PaymentIntentsService implements OnModuleInit, OnModuleDestroy {
       await setTenantContext(tx, staff.tenantId)
       return loadIntent(tx, staff.tenantId, intentId)
     })
+    // #340: a guest's phone payment is cancelled only by cancelGuestPayment - here its row would be released
+    // with the card still payable at Stripe.
+    if (isGuestCardIntent(current)) throw new NotFoundException({ code: 'not_found', message: 'No such payment intent' })
     if (isStripeReaderIntent(current) && isIntentActive(current)) {
       const { accountId, stripeReaderId } = await this.readerContext(staff.tenantId, current)
       if (accountId) await this.cards.cancelAtStripe(current, accountId, stripeReaderId)
@@ -456,6 +480,62 @@ export class PaymentIntentsService implements OnModuleInit, OnModuleDestroy {
       })
       return toPaymentIntentView(await tx.paymentIntent.findUniqueOrThrow({ where: { id: intent.id }, include: INTENT_INCLUDE }))
     })
+  }
+
+  /**
+   * #340: stops a card payment a guest left open on their phone, so staff can finish the bill. `approval` is the
+   * manager PIN the caller checked. Stripe first: only once it says the payment is cancelled is our row released.
+   * If the card already went through, cancelAtStripe has settled it (the tender is on the bill) - 409. If Stripe
+   * can't be reached or is charging the card right now, nothing changes - 502. Idempotent on a payment already over.
+   */
+  async cancelGuestPayment(staff: PosPrincipal, intentId: string, approval: ManagerApproval): Promise<PaymentIntentView> {
+    const plane = this.plane()
+    const intent = await plane.$transaction(async (tx) => {
+      await setTenantContext(tx, staff.tenantId)
+      return tx.paymentIntent.findFirst({ where: { id: intentId, tenantId: staff.tenantId, outletId: staff.outletId, ...GUEST_CARD_INTENT }, include: INTENT_INCLUDE })
+    })
+    if (!intent) throw new NotFoundException({ code: 'not_found', message: 'No such payment intent' })
+    if (intent.status === 'failed' || intent.status === 'cancelled') return toPaymentIntentView(intent)
+
+    // `expired` too: our clock ran out, but the phone can still pay it (ADR-011).
+    if (intent.status !== 'succeeded') {
+      const { accountId } = await this.readerContext(staff.tenantId, intent)
+      if (!accountId) throw cancelFailed('This restaurant has no card payment account to cancel it on.')
+      let wentThrough: boolean
+      try {
+        wentThrough = await this.cards.cancelAtStripe(intent, accountId)
+      } catch (error) {
+        if (!(error instanceof Stripe.errors.StripeError)) throw error
+        this.logger.error(`Guest payment ${intent.id} not cancelled at Stripe: ${error.message}`)
+        throw cancelFailed(error instanceof Stripe.errors.StripeInvalidRequestError ? 'The card is being charged right now, so it could not be cancelled.' : 'Stripe could not be reached.')
+      }
+      if (!wentThrough) {
+        return plane.$transaction(async (tx) => {
+          await setTenantContext(tx, staff.tenantId)
+          // CAS. Stripe's own "canceled" webhook may have closed the row first - still this cancel, so still audited, once.
+          const released = await tx.paymentIntent.updateMany({
+            where: { id: intent.id, OR: [{ status: { in: [...ACTIVE_INTENT_STATUSES, 'expired'] } }, { status: 'cancelled', failureReason: 'cancelled_at_provider' }] },
+            data: { status: 'cancelled', failureReason: 'cancelled_by_staff' },
+          })
+          if (released.count > 0) {
+            await tx.auditEvent.create({
+              data: {
+                tenantId: staff.tenantId,
+                actorId: staff.id,
+                actorEmail: staff.name,
+                approverId: approval.approverId,
+                approverName: approval.approverName,
+                action: 'payment.guest_card_cancelled',
+                reason: `Guest card payment ${intent.id} (${intent.amountMinor} ${intent.currency}) on bill ${intent.billId} cancelled before it was paid: ${approval.reason}`,
+                occurredAt: new Date(),
+              },
+            })
+          }
+          return toPaymentIntentView(await loadIntent(tx, staff.tenantId, intent.id))
+        })
+      }
+    }
+    throw new ConflictException({ code: 'already_succeeded', message: 'The card payment had already gone through, so it was not cancelled' })
   }
 
   /** GET outlets/:outletId/payment-intents - the terminal device's poll: this outlet's still-open requests, oldest first. Staff only see their own outlet, like the print spool. */

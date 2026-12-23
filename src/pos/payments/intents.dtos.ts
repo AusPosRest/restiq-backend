@@ -47,6 +47,22 @@ export class SimulateIntentDto {
   outcome!: SimulatedOutcome
 }
 
+/** #340: a card payment open on a guest's phone - it holds the bill until it finishes, runs out or a manager cancels it. */
+export interface GuestPaymentHoldView {
+  /** The payment intent id - what cancel-guest-payment takes. */
+  id: string
+  /** Whose share is being paid; null = the whole bill (the phone does not say who). */
+  guestName: string | null
+  amountMinor: number
+  startedAt: string
+}
+
+export interface ActiveIntentView {
+  intent: PaymentIntentView | null
+  /** Oldest first. */
+  guestPayments: GuestPaymentHoldView[]
+}
+
 // Wire shape shared with restiq-web's src/lib/payment-intent.ts
 // (PaymentIntentView) - keep the two in step.
 export interface PaymentIntentView {

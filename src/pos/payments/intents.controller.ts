@@ -2,7 +2,7 @@ import { Body, Controller, Get, HttpCode, Param, ParseUUIDPipe, Post, Query, Res
 import type { Response } from 'express'
 import { AnyStaff, CurrentStaff, PosPrincipal, RequirePermission } from '../../platform'
 import type { CardReaderView } from '../../ops'
-import { CreatePaymentIntentDto, PaymentIntentView, SimulateIntentDto } from './intents.dtos'
+import { ActiveIntentView, CreatePaymentIntentDto, PaymentIntentView, SimulateIntentDto } from './intents.dtos'
 import { PaymentIntentsService } from './intents.service'
 
 // Payments, first slice (issue #130): the simulated card terminal's routes.
@@ -31,7 +31,7 @@ export class PosPaymentIntentsController {
   // #286: resume a still-waiting card payment after the settle screen reloads.
   @Get('bills/:id/intents/active')
   @AnyStaff()
-  active(@CurrentStaff() staff: PosPrincipal, @Param('id', ParseUUIDPipe) billId: string): Promise<{ intent: PaymentIntentView | null }> {
+  active(@CurrentStaff() staff: PosPrincipal, @Param('id', ParseUUIDPipe) billId: string): Promise<ActiveIntentView> {
     return this.intents.activeForBill(staff, billId)
   }
 

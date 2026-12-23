@@ -31,6 +31,9 @@ export function isLiveReaderIntent(intent: Pick<IntentRow, 'provider' | 'rail' |
   return intent.provider === 'stripe' && intent.rail === 'card_terminal' && intent.providerRef !== null
 }
 
+/** #340: a Stripe card payment on a guest's phone. */
+export const GUEST_CARD_INTENT = { provider: 'stripe', rail: 'card_online' } satisfies Prisma.PaymentIntentWhereInput
+
 export function isIntentActive(intent: Pick<IntentRow, 'status'>): boolean {
   return (ACTIVE_INTENT_STATUSES as readonly string[]).includes(intent.status)
 }

@@ -41,10 +41,11 @@ import { setTenantContext } from '../tenant-context'
 import { linkedPeripheral, queueFor } from '../device-routing'
 import { localDateKey } from '../clock/clock.util'
 import { assertOwner, loadOrder } from '../orders/orders.service'
-import { buildInvoiceView, commitFinalize, createOrGetBillRecord, createTenderRecord, currencyForCountry, loadBill, loadTenantTaxProfile, lockBill, readStoredTaxBreakdown, refreshOpenBillTotals, toBillView } from './bill-core'
+import { buildInvoiceView, commitFinalize, createOrGetBillRecord, createTenderRecord, currencyForCountry, loadBill, loadTenantTaxProfile, lockBill, readStoredTaxBreakdown, refreshOpenBillTotals, stripeLivemode, toBillView } from './bill-core'
 import { computeTax } from './tax'
 import { BillView, CreditNoteLineView, CreditNoteView, FinalizeBillDto, InvoiceView, PaymentHistoryEntry, PaymentHistoryView, PaymentMethodTotal, PrintJobView, RefundBillDto, RefundDueDto, RefundDueEntry, RefundDueView } from './bills.dtos'
 import { LATE_CAPTURE_REFUND_DUE, LATE_CAPTURE_REFUNDED } from '../payments'
+import type { PaymentIntentView } from '../payments/intents.dtos'
 import { PaymentIntentsService } from '../payments/intents.service'
 import type { Prisma } from '../../generated/prisma/client'
 
@@ -181,7 +182,7 @@ export class BillsService {
       const rows = await tx.tender.findMany({
         where: { tenantId: staff.tenantId, createdAt: { gte: since }, bill: { outletId, status: 'finalized' } },
         orderBy: { createdAt: 'desc' },
-        include: { bill: { select: PAYMENT_BILL_SELECT } },
+        include: { bill: { select: PAYMENT_BILL_SELECT }, paymentIntent: { select: { provider: true, livemode: true } } },
       })
 
       const payments: PaymentHistoryEntry[] = rows
@@ -193,6 +194,7 @@ export class BillsService {
           amountMinor: Number(row.amountMinor),
           reference: row.reference,
           takenBy: row.bill.finalizedByStaff ? { staffId: row.bill.finalizedByStaff.id, name: row.bill.finalizedByStaff.name } : null,
+          livemode: stripeLivemode(row.paymentIntent),
           createdAt: row.createdAt.toISOString(),
         }))
 
@@ -225,6 +227,7 @@ export class BillsService {
           ...paymentBillRef(intent.bill),
           method: intent.rail,
           amountMinor: Number(intent.amountMinor),
+          livemode: stripeLivemode(intent),
           flaggedAt: (intent.succeededAt ?? intent.updatedAt).toISOString(),
         }))
         .sort((a, b) => b.flaggedAt.localeCompare(a.flaggedAt))
@@ -421,14 +424,7 @@ export class BillsService {
    * Bill" success criterion structurally, not just by convention.
    */
   async refund(staff: PosPrincipal, billId: string, dto: RefundBillDto): Promise<CreditNoteView> {
-    if (!dto.managerPin) {
-      if (!roleHasPermission(staff.role, 'refunds')) {
-        throw new ForbiddenException({ code: 'forbidden', message: 'Your role cannot do this' })
-      }
-      // Managers still need PIN approval; preserve the existing validation error.
-      throw new BadRequestException({ code: 'validation_failed', message: 'managerPin must be longer than or equal to 1 characters; managerPin must be a string' })
-    }
-    const managerPin = dto.managerPin
+    const managerPin = requirePin(staff, dto.managerPin)
     // #330: a refund is either items or a custom amount, never both.
     if (dto.amountMinor !== undefined && dto.lines !== undefined) {
       throw new BadRequestException({ code: 'validation_failed', message: 'Give either lines or amountMinor, not both' })
@@ -650,13 +646,7 @@ export class BillsService {
    * already refunded intent answers the same body without refunding again.
    */
   async refundDue(staff: PosPrincipal, intentId: string, dto: RefundDueDto): Promise<RefundDueView> {
-    if (!dto.managerPin) {
-      if (!roleHasPermission(staff.role, 'refunds')) {
-        throw new ForbiddenException({ code: 'forbidden', message: 'Your role cannot do this' })
-      }
-      throw new BadRequestException({ code: 'validation_failed', message: 'managerPin must be longer than or equal to 1 characters; managerPin must be a string' })
-    }
-    const managerPin = dto.managerPin
+    const managerPin = requirePin(staff, dto.managerPin)
     const plane = this.plane()
     return plane.$transaction(async (tx) => {
       await setTenantContext(tx, staff.tenantId)
@@ -712,6 +702,16 @@ export class BillsService {
   }
 
   /**
+   * #340: POST payment-intents/:id/cancel-guest-payment - a manager stops a card payment a guest left open on their
+   * phone. Same Refunds permission, manager PIN and reason as a refund, so it works from the cashier's till without
+   * losing the bill on screen. The PIN is checked before Stripe is asked; the rest is PaymentIntentsService's.
+   */
+  async cancelGuestPayment(staff: PosPrincipal, intentId: string, dto: RefundDueDto): Promise<PaymentIntentView> {
+    const approval = await this.managerAuth.authorize('refund', staff.tenantId, staff.outletId, requirePin(staff, dto.managerPin), dto.reason, staff.id)
+    return this.intents.cancelGuestPayment(staff, intentId, approval)
+  }
+
+  /**
    * #284: refunds `amountMinor` to the card(s) this bill was paid with through Stripe - on the guest's
    * phone (card_online) or on a card reader (card_terminal, #286). Both rails count whichever card method
    * the refund names: the till's one "Card" choice sends card_online for a reader-paid bill too. Nothing to
@@ -761,6 +761,13 @@ export class BillsService {
       throw error
     }
   }
+}
+
+/** The PIN approver supplies the Refunds permission (#240): without a PIN a role lacking it gets 403, a manager the usual 400. */
+function requirePin(staff: PosPrincipal, managerPin: string | undefined): string {
+  if (managerPin) return managerPin
+  if (!roleHasPermission(staff.role, 'refunds')) throw new ForbiddenException({ code: 'forbidden', message: 'Your role cannot do this' })
+  throw new BadRequestException({ code: 'validation_failed', message: 'managerPin must be longer than or equal to 1 characters; managerPin must be a string' })
 }
 
 function refundFailed(message: string): BadGatewayException {
