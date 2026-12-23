@@ -7,6 +7,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 ## [Unreleased]
 
 ### Fixed
+- **Background checks no longer keep an idle database awake** (#348): the reader sweep queries only for 10 minutes after a card reader was started or found overdue (and after a restart), otherwise hourly; the silent-device sweep runs hourly instead of every minute, so its alert can come up to an hour later than 48 h. Queries around the clock had used up the production database's monthly allowance twice.
 - **Client address on the dev API** (#346): `fly.dev.toml` trusted one proxy hop, so every caller was counted under the app's own Fly address and shared one sign-in and enrolment allowance. It is now 2, like production. Production's value was already right; the comments that said Cloudflare was one of its hops, and that direct callers could choose their address, are corrected. `client-ip.spec.ts` checks both files against the header Fly really sends.
 
 ### Added
