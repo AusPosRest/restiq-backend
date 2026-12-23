@@ -119,10 +119,21 @@ describe('the reader sweep leaves an idle database alone (#348)', () => {
   })
 
   it('keeps looking while an overdue reader could not be stopped', async () => {
-    const { findMany, service } = setup(() => [{ id: 'i-1', tenantId: TENANT }])
+    const { findMany, service } = setup(() => [{ id: 'i-1', tenantId: TENANT, expiresAt: new Date() }])
     vi.spyOn(service as unknown as { syncQuietly: () => Promise<void> }, 'syncQuietly').mockResolvedValue()
     await vi.advanceTimersByTimeAsync(30 * MINUTE)
     expect(findMany).toHaveBeenCalledTimes(60)
+    service.onModuleDestroy()
+  })
+
+  it('goes back to hourly when a reader still cannot be stopped an hour after its payment expired', async () => {
+    const expiresAt = new Date()
+    const { findMany, service } = setup(() => [{ id: 'i-1', tenantId: TENANT, expiresAt }])
+    await vi.advanceTimersByTimeAsync(80 * MINUTE)
+    findMany.mockClear()
+    await vi.advanceTimersByTimeAsync(5 * 60 * MINUTE)
+    expect(findMany.mock.calls.length).toBeLessThanOrEqual(5)
+    expect(findMany.mock.calls.length).toBeGreaterThanOrEqual(4)
     service.onModuleDestroy()
   })
 })

@@ -131,8 +131,9 @@ export class PaymentIntentsService implements OnModuleInit, OnModuleDestroy {
         await tx.$executeRaw`SELECT set_config('app.operator_context', 'operator', true)`
         return tx.paymentIntent.findMany({ where: { ...LIVE_READER_INTENT, status: { in: [...ACTIVE_INTENT_STATUSES] }, expiresAt: { lte: new Date() } } })
       })
-      // One Stripe could not stop stays active, so keep looking.
-      if (rows.length > 0) this.watchReadersUntil = Date.now() + READER_WATCH_MS
+      // One Stripe could not stop stays active, so keep looking - but only hourly once it has failed for an hour
+      // (its account may be gone for good), or that one row keeps the database awake forever.
+      if (rows.some((row) => row.expiresAt.getTime() > Date.now() - READER_IDLE_SWEEP_MS)) this.watchReadersUntil = Date.now() + READER_WATCH_MS
       for (const row of rows) await this.syncQuietly(row)
     } finally {
       this.sweeping = false
