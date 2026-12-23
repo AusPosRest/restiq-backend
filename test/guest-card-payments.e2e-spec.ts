@@ -3,12 +3,13 @@
 // (StripeService overridden) - nothing here reaches Stripe.
 import { INestApplication } from '@nestjs/common'
 import { Test } from '@nestjs/testing'
+import * as argon2 from 'argon2'
 import Stripe from 'stripe'
 import request from 'supertest'
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it } from 'vitest'
 import { AppModule } from '../src/app.module'
 import { createPrismaClient, PrismaClient } from '../src/db/client'
-import { StripeService, uuidv7 } from '../src/platform'
+import { signPosToken, StripeService, uuidv7 } from '../src/platform'
 
 interface BillBody {
   id: string
@@ -26,7 +27,7 @@ interface StartBody {
   currency: string
 }
 interface ErrorBody {
-  error: { code: string }
+  error: { code: string; message: string }
 }
 
 type FakePi = { id: string; object: 'payment_intent'; amount: number; currency: string; status: Stripe.PaymentIntent.Status; client_secret: string; metadata: Record<string, string>; last_payment_error: null }
@@ -35,6 +36,8 @@ type FakePi = { id: string; object: 'payment_intent'; amount: number; currency: 
 class FakeStripe {
   readonly intents = new Map<string, FakePi>()
   readonly calls: { method: string; params: unknown; options: unknown }[] = []
+  /** Set: Stripe can't be reached. */
+  down = false
   readonly paymentIntents = {
     create: (params: { amount: number; currency: string; metadata: Record<string, string> }, options: unknown) => {
       this.calls.push({ method: 'create', params, options })
@@ -45,11 +48,15 @@ class FakeStripe {
     },
     retrieve: (id: string, _params: unknown, options: unknown) => {
       this.calls.push({ method: 'retrieve', params: id, options })
+      if (this.down) return Promise.reject(new Stripe.errors.StripeConnectionError({ message: 'connection refused', type: 'api_error' }))
       return Promise.resolve(this.intents.get(id))
     },
     cancel: (id: string, _params: unknown, options: unknown) => {
       this.calls.push({ method: 'cancel', params: id, options })
+      if (this.down) return Promise.reject(new Stripe.errors.StripeConnectionError({ message: 'connection refused', type: 'api_error' }))
       const pi = this.intents.get(id)
+      // Like Stripe: a payment that went through, or is being charged, can't be cancelled.
+      if (pi?.status === 'succeeded' || pi?.status === 'processing') return Promise.reject(new Stripe.errors.StripeInvalidRequestError({ message: `status is ${pi.status}`, type: 'invalid_request_error' }))
       if (pi) pi.status = 'canceled'
       return Promise.resolve(pi)
     },
@@ -97,6 +104,7 @@ async function wipe(prisma: PrismaClient): Promise<void> {
   await prisma.ticket.deleteMany()
   await prisma.order.deleteMany()
   await prisma.clockEvent.deleteMany()
+  await prisma.shift.deleteMany()
   await prisma.staffUser.deleteMany()
   await prisma.role.deleteMany()
   await prisma.outletCapability.deleteMany()
@@ -168,7 +176,7 @@ describe('/guest/v1 card payments via Stripe (#284, e2e)', () => {
   const authed = (req: request.Test, token: string) => req.set('Authorization', `Bearer ${token}`)
 
   /** A Live AU tenant whose Stripe account is active, a table, and an order placed by `guests` guests at 1000 each. */
-  async function liveTable(opts: { guests: number; live?: boolean; active?: boolean; kiosk?: boolean; sandbox?: boolean }) {
+  async function liveTable(opts: { guests: number; live?: boolean; active?: boolean; kiosk?: boolean; sandbox?: boolean; account?: string }) {
     const tenantId = uuidv7()
     await prisma.tenantRegistryEntry.create({ data: { tenantId, region: 'in-mumbai', lifecycle: 'active' } })
     await prisma.tenant.create({
@@ -187,7 +195,7 @@ describe('/guest/v1 card payments via Stripe (#284, e2e)', () => {
       },
     })
     await prisma.tenantPaymentAccount.create({
-      data: { tenantId, stripeAccountId: ACCOUNT, cardPaymentsActive: opts.active ?? true, feePercentBps: 250, feeFixedMinor: 30n, ...(opts.sandbox ? { testStripeAccountId: SANDBOX_ACCOUNT, testCardPaymentsActive: true } : {}) },
+      data: { tenantId, stripeAccountId: opts.account ?? ACCOUNT, cardPaymentsActive: opts.active ?? true, feePercentBps: 250, feeFixedMinor: 30n, ...(opts.sandbox ? { testStripeAccountId: SANDBOX_ACCOUNT, testCardPaymentsActive: true } : {}) },
     })
     const brand = await prisma.brand.create({ data: { tenantId, name: 'Card Brand' } })
     const outlet = await prisma.outlet.create({ data: { tenantId, brandId: brand.id, name: 'Main', address: 'A1', type: 'dine_in', timezone: 'Australia/Sydney' } })
@@ -224,7 +232,7 @@ describe('/guest/v1 card payments via Stripe (#284, e2e)', () => {
     const orderId = (placed.body as { orderId: string }).orderId
     const bill = await authed(request(httpServer).post(`/guest/v1/orders/${orderId}/bill`), tokens[0]).send()
     expect(bill.status, JSON.stringify(bill.body)).toBe(201)
-    return { tenantId, tokens, bill: bill.body as BillBody }
+    return { tenantId, outletId: outlet.id, tokens, bill: bill.body as BillBody }
   }
 
   function succeed(intentId: string) {
@@ -368,5 +376,166 @@ describe('/guest/v1 card payments via Stripe (#284, e2e)', () => {
     expect(second.amountMinor).toBeGreaterThan(first.amountMinor)
     expect(stripe.calls.some((c) => c.method === 'cancel' && c.params === 'pi_e2e_1')).toBe(true)
     expect(await prisma.paymentIntent.findUniqueOrThrow({ where: { id: first.intentId } })).toMatchObject({ status: 'cancelled', failureReason: 'superseded' })
+  })
+
+  // #340: a guest opened card payment on the phone and left - staff see it, and a manager's PIN releases the bill.
+  describe('staff cancel a guest\'s phone card payment (#340)', () => {
+    const PIN = '2468'
+
+    async function staffAt(tenantId: string, outletId: string, roleName: string, pin?: string): Promise<string> {
+      const role = await prisma.role.create({ data: { tenantId, name: roleName, isSystem: true, isManager: roleName === 'Manager' } })
+      const staff = await prisma.staffUser.create({ data: { tenantId, roleId: role.id, name: `${roleName} One`, pinHash: pin ? await argon2.hash(pin) : undefined } })
+      return signPosToken({ sessionVersion: 0, id: staff.id, tenantId, outletId, name: staff.name })
+    }
+
+    async function held(opts: { guests?: number; share?: boolean } = {}) {
+      const t = await liveTable({ guests: opts.guests ?? 1 })
+      const guestId = opts.share ? t.bill.shares[0].guestId : undefined
+      const res = await authed(request(httpServer).post(`/guest/v1/bills/${t.bill.id}/card-payment`), t.tokens[0]).send({ guestId })
+      expect(res.status, JSON.stringify(res.body)).toBe(200)
+      const cashier = await staffAt(t.tenantId, t.outletId, 'Cashier')
+      const manager = await staffAt(t.tenantId, t.outletId, 'Manager', PIN)
+      await prisma.shift.create({ data: { tenantId: t.tenantId, outletId: t.outletId, openedByStaffId: (await prisma.staffUser.findFirstOrThrow({ where: { tenantId: t.tenantId } })).id, floatMinor: 0n } })
+      return { ...t, cashier, manager, intentId: (res.body as StartBody).intentId }
+    }
+
+    const cancel = (id: string, token: string, body: Record<string, unknown> = { managerPin: PIN, reason: 'Guest left' }) => authed(request(httpServer).post(`/pos/v1/payment-intents/${id}/cancel-guest-payment`), token).send(body)
+    const waiting = async (billId: string, token: string) => (await authed(request(httpServer).get(`/pos/v1/bills/${billId}/intents/active`), token).expect(200)).body as { intent: unknown; guestPayments: unknown[] }
+    const payCash = (bill: BillBody, token: string) => authed(request(httpServer).post(`/pos/v1/bills/${bill.id}/finalize`), token).send({ tenders: [{ method: 'cash', amountMinor: bill.totalMinor }] })
+    const row = (id: string) => prisma.paymentIntent.findUniqueOrThrow({ where: { id }, include: { tender: true } })
+    const audits = (tenantId: string) => prisma.auditEvent.findMany({ where: { tenantId, action: 'payment.guest_card_cancelled' } })
+
+    it('staff see who holds the bill and since when; the cancel stops it at Stripe, is audited, and the bill closes with cash', async () => {
+      const { tenantId, bill, cashier, intentId, tokens } = await held({ guests: 2, share: true })
+      const share = bill.shares[0]
+      const before = await row(intentId)
+      const blocked = await payCash(bill, cashier)
+      expect(blocked.status).toBe(409)
+      expect((blocked.body as ErrorBody).error).toMatchObject({ code: 'payment_pending', message: expect.stringContaining('A guest is paying by card on their phone') as string })
+      expect(await waiting(bill.id, cashier)).toEqual({ intent: null, guestPayments: [{ id: intentId, guestName: 'Guest 1', amountMinor: share.amountMinor, startedAt: before.createdAt.toISOString() }] })
+
+      const res = await cancel(intentId, cashier)
+      expect(res.status, JSON.stringify(res.body)).toBe(200)
+      expect(res.body).toMatchObject({ id: intentId, status: 'cancelled', failureReason: 'cancelled_by_staff' })
+      expect(stripe.calls.at(-1)).toEqual({ method: 'cancel', params: 'pi_e2e_1', options: { stripeAccount: ACCOUNT } })
+      const [audit, ...more] = await audits(tenantId)
+      expect(more).toEqual([])
+      expect(audit).toMatchObject({ actorEmail: 'Cashier One', approverName: 'Manager One' })
+      expect(audit.reason).toContain('Guest left')
+      expect((await waiting(bill.id, cashier)).guestPayments).toEqual([])
+
+      // A repeat changes nothing and asks Stripe nothing.
+      const calls = stripe.calls.length
+      expect((await cancel(intentId, cashier)).status).toBe(200)
+      expect(stripe.calls).toHaveLength(calls)
+      expect(await audits(tenantId)).toHaveLength(1)
+
+      // The guest's phone: the share is simply unpaid again.
+      const synced = await authed(request(httpServer).post(`/guest/v1/card-payments/${intentId}/sync`), tokens[0]).send({})
+      expect(synced.status).toBe(200)
+      expect((synced.body as BillBody).shares[0].status).toBe('outstanding')
+
+      expect((await payCash(bill, cashier)).status).toBe(200)
+    })
+
+    it('a whole-bill phone payment also stops a card reader send with the same words, not "cancel it on the terminal"', async () => {
+      const { bill, cashier } = await held()
+      const res = await authed(request(httpServer).post(`/pos/v1/bills/${bill.id}/intents`), cashier).send({ rail: 'card_terminal', amountMinor: bill.totalMinor, clientKey: uuidv7() })
+      expect(res.status).toBe(409)
+      expect((res.body as ErrorBody).error).toMatchObject({ code: 'payment_pending', message: expect.stringContaining('on their phone') as string })
+      expect((await waiting(bill.id, cashier)).guestPayments).toEqual([expect.objectContaining({ guestName: null, amountMinor: bill.totalMinor })])
+    })
+
+    it('the card already went through: the tender is recorded, nothing is cancelled, 409 already_succeeded', async () => {
+      const { tenantId, bill, cashier, intentId } = await held()
+      succeed(intentId)
+      const res = await cancel(intentId, cashier)
+      expect(res.status).toBe(409)
+      expect((res.body as ErrorBody).error.code).toBe('already_succeeded')
+      const after = await row(intentId)
+      expect(after.status).toBe('succeeded')
+      expect(after.tender).toMatchObject({ method: 'card_online', amountMinor: BigInt(bill.totalMinor) })
+      expect((await prisma.bill.findUniqueOrThrow({ where: { id: bill.id } })).status).toBe('finalized')
+      expect(await audits(tenantId)).toEqual([])
+      expect((await cancel(intentId, cashier)).status).toBe(409)
+      expect(await prisma.tender.count({ where: { billId: bill.id } })).toBe(1)
+    })
+
+    it('Stripe unreachable, or the card being charged right now: 502 cancel_failed, nothing changes and the bill stays held', async () => {
+      const { tenantId, bill, cashier, intentId } = await held()
+      stripe.down = true
+      const down = await cancel(intentId, cashier)
+      expect(down.status).toBe(502)
+      expect((down.body as ErrorBody).error).toMatchObject({ code: 'cancel_failed', message: expect.stringContaining('Nothing was changed') as string })
+      stripe.down = false
+      const pi = [...stripe.intents.values()][0]
+      pi.status = 'processing'
+      const charging = await cancel(intentId, cashier)
+      expect(charging.status).toBe(502)
+      expect((charging.body as ErrorBody).error.message).toContain('being charged')
+      expect(await row(intentId)).toMatchObject({ status: 'pending', failureReason: null })
+      expect(await audits(tenantId)).toEqual([])
+      expect((await payCash(bill, cashier)).status).toBe(409)
+    })
+
+    it('Stripe\'s own "canceled" webhook landing first still leaves one audited staff cancel', async () => {
+      const { tenantId, cashier, intentId } = await held()
+      const original = stripe.paymentIntents.cancel
+      stripe.paymentIntents.cancel = async (id, params, options) => {
+        const pi = await original(id, params, options)
+        await prisma.paymentIntent.update({ where: { id: intentId }, data: { status: 'cancelled', failureReason: 'cancelled_at_provider' } })
+        return pi
+      }
+      expect((await cancel(intentId, cashier)).status).toBe(200)
+      expect((await row(intentId)).failureReason).toBe('cancelled_by_staff')
+      expect(await audits(tenantId)).toHaveLength(1)
+    })
+
+    it('needs a PIN that holds Refunds, at this tenant and outlet; the plain terminal cancel cannot touch it', async () => {
+      const { tenantId, outletId, cashier, manager, intentId } = await held()
+      const waiter = await staffAt(tenantId, outletId, 'Waiter', '1357')
+      expect((await cancel(intentId, cashier, { reason: 'x' })).status).toBe(403)
+      expect((await cancel(intentId, manager, { reason: 'x' })).status).toBe(400)
+      expect((await cancel(intentId, cashier, { managerPin: PIN })).status).toBe(400)
+      expect((await cancel(intentId, waiter, { managerPin: '1357', reason: 'x' })).status).toBe(401)
+      const brand = await prisma.brand.findFirstOrThrow({ where: { tenantId } })
+      const other = await prisma.outlet.create({ data: { tenantId, brandId: brand.id, name: 'Other', address: 'A2', type: 'dine_in', timezone: 'Australia/Sydney' } })
+      const managerRow = await prisma.staffUser.findFirstOrThrow({ where: { tenantId, name: 'Manager One' } })
+      const elsewhere = signPosToken({ sessionVersion: 0, id: managerRow.id, tenantId, outletId: other.id, name: managerRow.name })
+      expect((await cancel(intentId, elsewhere)).status).toBe(404)
+      const outsider = await liveTable({ guests: 1, account: 'acct_e2e_outsider' })
+      const outsiderManager = await staffAt(outsider.tenantId, outsider.outletId, 'Manager', PIN)
+      expect((await cancel(intentId, outsiderManager)).status).toBe(404)
+
+      // The settle_bills cancel would have released the row with the card still payable at Stripe.
+      const plain = await authed(request(httpServer).post(`/pos/v1/payment-intents/${intentId}/cancel`), cashier).send()
+      expect(plain.status).toBe(404)
+      expect(await row(intentId)).toMatchObject({ status: 'pending' })
+      expect(stripe.calls.map((c) => c.method)).toEqual(['create'])
+    })
+  })
+
+  // web#594: what the till needs to say "this refunds real money".
+  it('payments and bill tenders carry the Stripe payment\'s own mode; null when Stripe did not take it', async () => {
+    const { tenantId, outletId, bill, tokens } = await liveTable({ guests: 1 })
+    const res = await authed(request(httpServer).post(`/guest/v1/bills/${bill.id}/card-payment`), tokens[0]).send({})
+    const { intentId } = res.body as StartBody
+    succeed(intentId)
+    const paid = await authed(request(httpServer).post(`/guest/v1/card-payments/${intentId}/sync`), tokens[0]).send({})
+    expect((paid.body as BillBody).status).toBe('finalized')
+    const intent = await prisma.paymentIntent.findUniqueOrThrow({ where: { id: intentId } })
+    const base = { tenantId, outletId, billId: bill.id, rail: 'card_terminal' as const, amountMinor: 500n, currency: 'AUD', status: 'succeeded' as const, clientPayload: {}, expiresAt: new Date(), succeededAt: new Date(), failureReason: 'late_capture_refund_due' }
+    await prisma.paymentIntent.create({ data: { ...base, provider: 'stripe', providerRef: 'pi_sandbox', livemode: false, clientKey: 'sandbox' } })
+    await prisma.paymentIntent.create({ data: { ...base, provider: 'simulated', clientKey: 'simulated' } })
+
+    const role = await prisma.role.create({ data: { tenantId, name: 'Cashier', isSystem: true, isManager: false } })
+    const staff = await prisma.staffUser.create({ data: { tenantId, roleId: role.id, name: 'Asha' } })
+    const token = signPosToken({ sessionVersion: 0, id: staff.id, tenantId, outletId, name: staff.name })
+    const list = (await authed(request(httpServer).get(`/pos/v1/outlets/${outletId}/payments`), token).expect(200)).body as { payments: { livemode: boolean | null }[]; refundsDue: { livemode: boolean | null }[] }
+    expect(intent.livemode).toBe(true)
+    expect(list.payments.map((p) => p.livemode)).toEqual([true])
+    expect(list.refundsDue.map((r) => r.livemode).sort()).toEqual([false, null])
+    const view = (await authed(request(httpServer).get(`/pos/v1/bills/${bill.id}`), token).expect(200)).body as { tenders: { livemode: boolean | null }[] }
+    expect(view.tenders.map((t) => t.livemode)).toEqual([true])
   })
 })

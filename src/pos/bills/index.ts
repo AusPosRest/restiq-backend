@@ -12,6 +12,7 @@ export {
   computeSubtotal,
   createOrGetBillRecord,
   createTenderRecord,
+  guestPaying,
   isUniqueViolation,
   loadBill,
   loadTenantTaxProfile,

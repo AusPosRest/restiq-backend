@@ -1478,7 +1478,8 @@ a real Postgres test DB)
   `already_terminal` on a contradictory second tap; idempotent on the same
   outcome), `GET pos/v1/outlets/:outletId/payment-intents` (own outlet
   only, 403 `outlet_mismatch`; sweeps expiry first). `commitFinalize` now
-  409s `payment_pending` while an intent is active and unexpired;
+  409s `payment_pending` while an intent is active and unexpired (#340: one on a guest's phone
+  can be cancelled by a manager, see `qr-self-order.md`);
   `FinalizeBillDto.tenders` may be empty (the terminal may have covered the
   whole bill); `TenderView` gained `paymentIntentId` and `riskAcknowledged`
   (stored from `TenderDto.riskAcknowledged`, not yet enforced - B5).
@@ -1729,6 +1730,8 @@ a real Postgres test DB)
   `byMethod[]` is `{ method, count, amountMinor }` sorted by amount.
 - **Built in:** `bills.service.ts#listPaymentsToday`, `bills.dtos.ts`
   `PaymentHistoryView`. `bill-core.ts#currencyForCountry` is now exported.
+- **`livemode` (web #594):** `payments[]`, `refundsDue[]` and a bill's `tenders[]` say which Stripe world the payment
+  was taken in (`true` real money, `false` sandbox, `null` not Stripe), so the till can warn before a real refund.
 - **Refunds owed (issue #316):** the same response carries `refundsDue[]` - payment intents at the outlet
   with `failureReason = late_capture_refund_due` (a card captured after the bill was settled another way, or
   after the intent was cancelled or failed) flagged in the last 7 days, newest first:

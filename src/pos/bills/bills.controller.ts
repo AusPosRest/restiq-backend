@@ -2,6 +2,7 @@ import { Body, Controller, ForbiddenException, Get, HttpCode, Param, ParseUUIDPi
 import type { Response } from 'express'
 import { AnyStaff, CurrentStaff, PosPrincipal, RequirePermission, roleHasPermission } from '../../platform'
 import { DeviceSourceDto } from '../devices/devices.dtos'
+import type { PaymentIntentView } from '../payments/intents.dtos'
 import { BillsService } from './bills.service'
 import { BillView, CreditNoteView, FinalizeBillDto, InvoiceView, PaymentHistoryView, PrintJobView, RefundBillDto, RefundDueDto, RefundDueView } from './bills.dtos'
 
@@ -66,6 +67,14 @@ export class PosBillsController {
   @HttpCode(200)
   refundDue(@CurrentStaff() staff: PosPrincipal, @Param('id', ParseUUIDPipe) id: string, @Body() dto: RefundDueDto): Promise<RefundDueView> {
     return this.bills.refundDue(staff, id, dto)
+  }
+
+  // #340: a manager stops a card payment left open on a guest's phone - same PIN + reason gate as refund-due.
+  @Post('payment-intents/:id/cancel-guest-payment')
+  @AnyStaff()
+  @HttpCode(200)
+  cancelGuestPayment(@CurrentStaff() staff: PosPrincipal, @Param('id', ParseUUIDPipe) id: string, @Body() dto: RefundDueDto): Promise<PaymentIntentView> {
+    return this.bills.cancelGuestPayment(staff, id, dto)
   }
 
   // Simulated printer spool (issue #127). Same owner-unrestricted auth as

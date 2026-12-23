@@ -648,6 +648,11 @@ Contract: `stripe-284-427-contract.md` (web #427). Builds on #282's connected ac
   `payment.late_capture_refund_due`) instead - refunding it is manual, as for any late capture. A
   declined card is cancelled at Stripe before the row is marked failed, so a failed row can never
   capture later; the phone starts a new attempt.
+- **Staff cancel (#340)** - an open phone payment holds the bill (`payment_pending`) until it ends or its 15 minutes
+  run out. The till lists them (`guestPayments[]` on `GET bills/:id/intents/active`) and a manager can stop one with
+  `POST payment-intents/:id/cancel-guest-payment` (PIN + reason, Refunds permission). `cancelAtStripe` runs first; the
+  row is released only after it. Already paid: settled as usual, 409. Unreachable or `processing`: 502, no change.
+  The phone's next confirm is refused by Stripe (PaymentIntent `canceled`) and its sync returns the open bill.
 - **Refunds** - a `card_online` credit note on a bill with Stripe card tenders refunds the note total at
   Stripe (fullest payment first, split only if needed, `refund_application_fee`) inside the refund
   transaction; a refusal is 502 `refund_failed` and no credit note.

@@ -502,7 +502,7 @@ describe('#286 card readers and reader orders (e2e)', () => {
       const tenders = await prisma.tender.findMany({ where: { billId: b.billId } })
       expect(tenders).toEqual([expect.objectContaining({ method: 'card_terminal', amountMinor: BigInt(b.totalMinor), paymentIntentId: intent.id })])
       // Settled: nothing left to resume.
-      expect((await authed(request(httpServer).get(`/pos/v1/bills/${b.billId}/intents/active`), b.token)).body).toEqual({ intent: null })
+      expect((await authed(request(httpServer).get(`/pos/v1/bills/${b.billId}/intents/active`), b.token)).body).toEqual({ intent: null, guestPayments: [] })
       const finalize = await authed(request(httpServer).post(`/pos/v1/bills/${b.billId}/finalize`), b.token).send({ tenders: [] })
       expect(finalize.status, JSON.stringify(finalize.body)).toBe(200)
     })

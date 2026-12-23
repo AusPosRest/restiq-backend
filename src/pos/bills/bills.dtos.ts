@@ -80,6 +80,9 @@ export interface TenderView {
   // unless the client recorded tenderedMinor on a cash tender.
   tenderedMinor: number | null
   changeMinor: number | null
+  // web#594: a Stripe payment's own mode - true = refunding it sends real money, whatever mode the
+  // restaurant is in now; false = Stripe sandbox; null = not a Stripe payment.
+  livemode: boolean | null
   createdAt: string
 }
 
@@ -173,6 +176,7 @@ export class RefundBillDto {
 }
 
 // #329: refund a late-captured card payment (RefundDueEntry) from the till - same PIN + reason as a bill refund.
+// #340: also the body of cancel-guest-payment.
 export class RefundDueDto {
   @ValidateIf((dto: RefundDueDto) => dto.managerPin !== undefined) @IsString() @MinLength(1)
   managerPin?: string
@@ -327,6 +331,8 @@ export interface PaymentHistoryEntry {
   amountMinor: number
   reference: string | null
   takenBy: { staffId: string; name: string } | null
+  /** web#594: as TenderView.livemode. */
+  livemode: boolean | null
   createdAt: string
 }
 
@@ -349,6 +355,8 @@ export interface RefundDueEntry {
   /** The intent's rail - the same names tenders use. */
   method: PaymentRail
   amountMinor: number
+  /** web#594: as TenderView.livemode. */
+  livemode: boolean | null
   /** succeededAt, or updatedAt when the capture landed on a cancelled/failed intent. */
   flaggedAt: string
 }

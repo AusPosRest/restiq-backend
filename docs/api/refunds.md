@@ -27,3 +27,16 @@ Other body validation and bill/line validation remain in force. `approvedByStaff
 - A Stripe payment is refunded in full (what is left at Stripe; nothing when already refunded there) on the restaurant's account, idempotency key `refund-due:<id>`. Stripe refusing: 502 `refund_failed`, the payment stays owed. A simulated payment makes no provider call.
 - The intent's `failureReason` becomes `late_capture_refunded`, so it leaves `refundsDue[]`; audit `payment.late_capture_refunded` (actor, approver, reason, amount). No credit note: the money was never a tender.
 - Not this tenant's or the signed-in outlet's: 404 `not_found`. Not owed back: 409 `not_refund_due`. Already refunded: 200 with the same body, no second refund.
+
+## Which payments are real money (web #594)
+
+`livemode` is on `payments[]` and `refundsDue[]` of `GET /pos/v1/outlets/:outletId/payments` and on a bill's `tenders[]`: `true` = Stripe live, so a refund sends real money whatever mode the restaurant is in now; `false` = Stripe sandbox; `null` = not a Stripe payment.
+
+## Cancelling a card payment open on a guest's phone (#340)
+
+`GET /pos/v1/bills/:id/intents/active` returns `{ intent, guestPayments: [{ id, guestName, amountMinor, startedAt }] }`. `guestName` is null when the guest is paying the whole bill.
+
+`POST /pos/v1/payment-intents/:id/cancel-guest-payment` `{ managerPin, reason }` stops one, before any money has moved. 200 with the payment intent (`cancelled`, `cancelled_by_staff`); same PIN rules as a refund; same tenant and outlet only (404). Repeating it is safe.
+
+- 409 `already_succeeded`: the card had already gone through. It is recorded on the bill; nothing was cancelled.
+- 502 `cancel_failed`: Stripe could not be reached, or is charging the card right now. Nothing changed.
