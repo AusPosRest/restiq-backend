@@ -6,6 +6,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Fixed
+- **Client address on the dev API** (#346): `fly.dev.toml` trusted one proxy hop, so every caller was counted under the app's own Fly address and shared one sign-in and enrolment allowance. It is now 2, like production. Production's value was already right; the comments that said Cloudflare was one of its hops, and that direct callers could choose their address, are corrected. `client-ip.spec.ts` checks both files against the header Fly really sends.
+
 ### Added
 - **The owner can view a staff member's PIN** (#344): `POST /admin/v1/staff/:id/reveal-pin` -> 200 `{ pin }`, for the owner or an operator in service mode. Issuing a PIN now also stores an AES-256-GCM copy in `staff_users.pin_encrypted` (key from the new `STAFF_PIN_KEY`, at least 32 characters; unset = nothing stored and viewing is off); sign-in still checks only the argon2 hash. Every view is audited `staff.pin_viewed`. 409 `conflict` when the PIN is not active, 409 `pin_not_viewable` for a PIN issued before this change (reset it to see the new one). Revoking clears the copy. Bootstrap and pull never send `pin_encrypted` to hub tills. Migration `20261216100000_staff_pin_encrypted`.
 

@@ -7,12 +7,12 @@ The API refuses to boot in production when any setting below is missing or unsaf
 - [ ] `OPS_JWT_SECRET`, `ADMIN_JWT_SECRET`, `POS_JWT_SECRET`, `GUEST_JWT_SECRET`: all different and at least 32 random characters. Generate each with `openssl rand -base64 48`.
 - [ ] `PROXY_SHARED_SECRET`: at least 32 characters. **Vercel's `PROXY_SHARED_SECRET` must have the same value.**
 - [ ] `WEB_ORIGIN`: the production web origin, https.
-- [ ] `APP_ORIGINS` (optional, #346): `https://appassets.androidplatform.net` once the Android app ships its bundled till screens. Without it those tills cannot reach the API.
+- [ ] `APP_ORIGINS` (optional, #346): `https://appassets.androidplatform.net` once the Android app ships its bundled till screens. Without it those tills cannot reach the API. The app calls `https://restiq-backend.fly.dev`, not `api.niftypos.com.au`, so it keeps working when Cloudflare is down.
 - [ ] `HOME_REGION`: must equal the region the existing tenants are registered in.
   - Check with `SELECT region, count(*) FROM tenant_registry GROUP BY region;`, which should give one row.
   - Setting a different value strands every existing tenant: `planeFor` throws.
 - [ ] `ALERT_WEBHOOK_URL`: the incoming-webhook URL of the on-call channel (see [alerts.md](alerts.md)). `off` boots with log-only alerts (#274) - a stopgap until the channel exists.
-- [ ] `fly.toml [env]` already pins `PAYMENTS_SIMULATOR=off` and `TRUST_PROXY_HOPS=2` (Cloudflare's edge, then Fly's - #272). Don't override either as a secret.
+- [ ] `fly.toml [env]` already pins `PAYMENTS_SIMULATOR=off` and `TRUST_PROXY_HOPS=2` (both hops are Fly's own, so it holds with and without Cloudflare in front - #346). Don't override either as a secret.
 
 ## Region and data placement
 - [ ] The Fly `primary_region` (`syd`) is close to the Neon region. Check it in the Neon console under Project settings, then Region.

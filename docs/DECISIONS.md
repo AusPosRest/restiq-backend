@@ -46,6 +46,7 @@
 - The website was a single point of failure for tills: with its host down, a healthy API was unreachable. A bundled till needs only the API.
 - CORS is not the access control on these routes. They take a bearer token only (no cookie), and `PosAuthGuard` re-checks staff, device, outlet and role on every request, so listing an origin grants a browser nothing a non-browser client did not already have.
 - Direct calls carry no proxy secret, so the tenant-address check and the forwarded client IP do not apply to them: the tenant comes from the token, and PIN throttling uses the enrolled device's allowance or `req.ip` (`TRUST_PROXY_HOPS`).
+- The app calls `restiq-backend.fly.dev`, so an outage at Cloudflare does not stop tills. `TRUST_PROXY_HOPS=2` is right for that path: Fly adds the caller and then the app's own address to `X-Forwarded-For`, so `req.ip` is the real caller and a header they write themselves is ignored. Known ceiling: a call through Cloudflare without the web app's proxy secret is keyed on Cloudflare's edge address, shared but not forgeable.
 - New rule: app versions stay in the field after a release, so `/pos/v1`, `/kitchen/v1` and `/device/v1` changes must stay backward compatible (additive) or be versioned.
 
 ## 2026-11-21 - Operators may hold an admin-realm token in service mode (amends AD-10) - #314

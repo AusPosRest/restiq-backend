@@ -21,8 +21,8 @@ primary_region = "iad"
 
 [env]
   PAYMENTS_SIMULATOR = "off"
-  # api.dev.niftypos.com.au is DNS-only (grey cloud): Fly's edge is the one hop.
-  TRUST_PROXY_HOPS = "1"
+  # Same as fly.toml: both hops are Fly's own. With 1, every caller shared the app's own Fly address.
+  TRUST_PROXY_HOPS = "2"
 
 [build]
 

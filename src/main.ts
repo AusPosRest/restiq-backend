@@ -20,8 +20,8 @@ async function bootstrap(): Promise<void> {
   const app = await NestFactory.create<NestExpressApplication>(AppModule, { rawBody: true })
   // restiq-backend#171: sign-in throttling keys on the client IP (req.ip).
   // Behind a proxy that address is in X-Forwarded-For, which a client can
-  // also write itself - so trust exactly the proxy hops we run behind (Fly's
-  // edge = 1) and no more. Unset/0: use the socket address, ignore the header.
+  // also write itself - so trust exactly the proxy hops we run behind (Fly
+  // = 2, see fly.toml) and no more. Unset/0: use the socket address, ignore the header.
   const trustProxyHops = Number(process.env.TRUST_PROXY_HOPS ?? 0)
   if (!Number.isInteger(trustProxyHops) || trustProxyHops < 0) {
     throw new Error('TRUST_PROXY_HOPS must be a whole number of proxy hops (0 = none)')

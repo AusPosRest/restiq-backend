@@ -25,10 +25,12 @@ primary_region = "syd"
   # money moving. Never on in production - card is taken on the venue's own
   # terminal and recorded as an external payment until a real provider lands.
   PAYMENTS_SIMULATOR = "off"
-  # restiq-backend#171/#272: api.dailypos.shop goes through Cloudflare's edge,
-  # then Fly's - two hops - so req.ip is the real client for throttling,
-  # never a raw header. (Traffic sent straight to restiq-backend.fly.dev skips
-  # Cloudflare, so there the client can choose the address.)
+  # restiq-backend#171/#346: two hops are Fly's own: its proxy, and the app's Fly
+  # address it adds as the last X-Forwarded-For entry. So a call straight to
+  # restiq-backend.fly.dev (the Android app) is keyed on the real caller, and one
+  # through Cloudflare on Cloudflare's edge address; neither can be chosen by the
+  # caller. The website passes its visitors' addresses itself (client-ip.ts).
+  # Not 3: that would let a direct caller choose. Checked in client-ip.spec.ts.
   TRUST_PROXY_HOPS = "2"
 
 [build]
