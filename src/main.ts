@@ -5,7 +5,7 @@ import 'reflect-metadata'
 import { NestFactory } from '@nestjs/core'
 import type { NestExpressApplication } from '@nestjs/platform-express'
 import { AppModule } from './app.module'
-import { assertProductionConfig } from './platform'
+import { appOrigins, assertProductionConfig } from './platform'
 
 async function bootstrap(): Promise<void> {
   // restiq-backend#175: a production boot with a missing/unsafe setting stops here, listing all of them.
@@ -20,8 +20,8 @@ async function bootstrap(): Promise<void> {
   const app = await NestFactory.create<NestExpressApplication>(AppModule, { rawBody: true })
   // restiq-backend#171: sign-in throttling keys on the client IP (req.ip).
   // Behind a proxy that address is in X-Forwarded-For, which a client can
-  // also write itself - so trust exactly the proxy hops we run behind (Fly's
-  // edge = 1) and no more. Unset/0: use the socket address, ignore the header.
+  // also write itself - so trust exactly the proxy hops we run behind (Fly
+  // = 2, see fly.toml) and no more. Unset/0: use the socket address, ignore the header.
   const trustProxyHops = Number(process.env.TRUST_PROXY_HOPS ?? 0)
   if (!Number.isInteger(trustProxyHops) || trustProxyHops < 0) {
     throw new Error('TRUST_PROXY_HOPS must be a whole number of proxy hops (0 = none)')
@@ -35,7 +35,8 @@ async function bootstrap(): Promise<void> {
   app.useBodyParser('json', { limit: '512kb' })
   // #282: rawBody (above) keeps req.rawBody for Stripe webhook signature checks.
   // credentials: the operator's session cookie rides this same path.
-  app.enableCors({ origin: webOrigin, credentials: true })
+  // #346: plus the Android app's bundled screens (APP_ORIGINS), which send a bearer token and no cookie.
+  app.enableCors({ origin: [webOrigin, ...appOrigins(process.env)], credentials: true })
 
   // .env sets 8180 on the dev machine. This fallback matches Fly's internal_port,
   // so fly.toml needs no [env] block.
